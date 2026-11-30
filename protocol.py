@@ -1,6 +1,7 @@
 # protocol.py — SBP(StockBattle Protocol) 공용 정의
 # 서버와 클라이언트가 같은 약속을 쓰도록 상수와 전송 함수를 한 곳에 모은다.
 
+VERSION = 'SBP/1.0'  # 프로토콜 버전 — 접속 첫 메시지 HELLO:SBP/1.0 으로 확인한다
 HOST = '127.0.0.1'   # 클라이언트가 접속할 서버 주소 (같은 컴퓨터)
 PORT = 5000
 SEP = ':'            # 필드 구분자

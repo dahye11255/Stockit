@@ -72,18 +72,24 @@ class TestMarket(unittest.TestCase):
         self.assertTrue(0.03 <= rates['BADA'] <= 0.05)
         self.assertEqual(g.market.net_volume['BADA'], 0)               # 초기화됨
 
-    def test_hint_direction(self):
+    def test_news_rate(self):
+        # 뉴스 종목은 뉴스 변동률을 그대로 쓴다 (한도 ±5%를 넘을 수 있음)
         g = running_game()
-        rates, _ = g.market.next_prices(hint=('STAR', 'UP'))
-        self.assertTrue(0.03 <= rates['STAR'] <= 0.05)
-        rates, _ = g.market.next_prices(hint=('STAR', 'DOWN'))
-        self.assertTrue(-0.05 <= rates['STAR'] <= -0.03)
+        rates, _ = g.market.next_prices(news=('STAR', 0.12))
+        self.assertEqual(rates['STAR'], 0.12)
+        self.assertEqual(g.market.prices['STAR'], 16_800)
 
-    def test_halt_after_crash(self):
-        # 순매도 200주 → −10% 효과 → 하한(−5%)에 닿음 → 다음 라운드 거래 정지
+    def test_volume_alone_never_halts(self):
+        # 거래량만으로는 −5%까지만 떨어지므로 거래 정지(−10%)가 되지 않는다
         g = running_game()
         g.market.net_volume['BADA'] = -200
         _, halted = g.market.next_prices()
+        self.assertNotIn('BADA', halted)
+
+    def test_halt_after_crash(self):
+        # 악재 뉴스 −12% → 다음 라운드 거래 정지
+        g = running_game()
+        _, halted = g.market.next_prices(news=('BADA', -0.12))
         self.assertIn('BADA', halted)
         self.assertEqual(g.buy('lee', 'BADA', 1), (False, 'Halted'))
 

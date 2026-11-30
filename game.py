@@ -15,8 +15,8 @@ STOCKS = {
 
 RANDOM_RANGE = 0.02      # 기본 무작위 변동 ±2%
 VOLUME_EFFECT = 0.0005   # 순매수 1주당 +0.05%
-LIMIT = 0.05             # 한 라운드 변동 한도 ±5% (하한에 닿으면 거래 정지)
-HINT_RANGE = (0.03, 0.05)  # 힌트 종목은 힌트 방향으로 3~5%
+LIMIT = 0.05             # 뉴스 없는 종목의 한 라운드 변동 한도 ±5%
+HALT_RATE = -0.10        # 한 라운드에 이만큼 이상 떨어지면 다음 라운드 거래 정지
 
 
 class Account:
@@ -49,22 +49,21 @@ class Market:
         # 체결 수량을 누적한다. 매수는 +, 매도는 −.
         self.net_volume[code] += qty
 
-    def next_prices(self, hint=None):
+    def next_prices(self, news=None):
         # 장 마감 때 새 시세를 계산한다.
-        # hint = (종목코드, 'UP' 또는 'DOWN') 이면 그 종목은 힌트 방향으로 움직인다.
+        # news = (종목코드, 변동률) 이면 그 종목은 뉴스 변동률을 그대로 쓴다(거래량·한도 무시).
         # 돌려주는 값: {종목코드: 변동률}, 다음 라운드 거래 정지 종목 집합
         rates = {}
         for code in STOCKS:
-            if hint and hint[0] == code:
-                size = self.rng.uniform(*HINT_RANGE)
-                rate = size if hint[1] == 'UP' else -size
+            if news and news[0] == code:
+                rate = news[1]
             else:
                 rate = self.rng.uniform(-RANDOM_RANGE, RANDOM_RANGE) + self.net_volume[code] * VOLUME_EFFECT
-            rate = max(-LIMIT, min(LIMIT, rate))                         # ±5% 제한
+                rate = max(-LIMIT, min(LIMIT, rate))                    # ±5% 제한
             self.prices[code] = int(round(self.prices[code] * (1 + rate), -1))  # 10원 단위
             rates[code] = rate
         self.net_volume = {code: 0 for code in STOCKS}                  # 거래량 초기화
-        self.halted = {code for code, r in rates.items() if r <= -LIMIT}  # 하한 도달 → 다음 라운드 정지
+        self.halted = {code for code, r in rates.items() if r <= HALT_RATE}  # 급락 → 다음 라운드 정지
         return rates, set(self.halted)
 
     def price_text(self):
@@ -133,3 +132,8 @@ class Game:
         prices = self.market.prices
         return sorted(((n, a.value(prices)) for n, a in self.accounts.items()),
                       key=lambda x: x[1], reverse=True)
+
+    def ranking_text(self, top=None):
+        # 프로토콜용 순위 문자열.  예) kim=1031000,lee=998000
+        rows = self.ranking()[:top] if top else self.ranking()
+        return ','.join(f'{n}={v}' for n, v in rows) or '-'
