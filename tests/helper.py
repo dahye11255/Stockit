@@ -16,14 +16,14 @@ class TestClient:
         self.buf = b''
         self.pending = []
         if hello:
-            self.send(f'HELLO:{VERSION}')
-            self.expect('Success:HELLO')
+            self.send(f'CONN:HELLO:{VERSION}')
+            self.expect('Success:CONN:HELLO')
         if name == 'admin':
-            self.send('ADMIN:admin1234')
-            self.expect('Success:ADMIN')
+            self.send('CONN:ADMIN:admin1234')
+            self.expect('Success:CONN:ADMIN')
         elif name:
-            self.send(f'ID:{name}')
-            self.expect(f'Success:ID:{name}')
+            self.send(f'CONN:ID:{name}')
+            self.expect(f'Success:CONN:ID:{name}')
 
     def send(self, text):
         self.sock.sendall((text + '\n').encode())

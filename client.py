@@ -24,15 +24,15 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'No_Stock': '보유 수량이 부족합니다', 'Halted': '거래 정지된 종목입니다', 'No_Such_User': '없는 사용자가 있습니다',
 }
 
-HELP = '''명령어
-  start                  게임 시작(방장)
-  buy HANB 10            매수        sell HANB 5   매도
-  price / me / rank      시세 · 내 계좌 · 순위
-  to lee 내용            귓속말       to lee,park 내용   여러 명에게
-  그냥 입력               방 채팅
-  notice 내용 / kick lee  (관리자) 공지 · 강퇴
-  raw BUY:HANB:10        프로토콜 원문 그대로 전송(테스트용)
-  help / q               도움말 · 종료'''
+HELP = """명령어
+  [게임]  start                    게임 시작(방장)
+  [매매]  buy HANB 10 / sell HANB 5  매수 · 매도      me   내 계좌
+  [시세]  price / rank              시세 · 순위
+  [메시지] to lee 내용 / to lee,park 내용   귓속말(1명 · 여러 명)
+          그냥 입력                  방 채팅
+  [관리자] notice 내용 / kick lee     공지 · 강퇴
+  raw TRADE:BUY:HANB:10   프로토콜 원문 그대로 전송(테스트용)
+  help / q                도움말 · 종료"""
 
 
 def won(x):
@@ -68,76 +68,96 @@ def ranking(text):
     return '  '.join(f'{i}. {n} {won(v)}' for i, (n, v) in enumerate(rows, 1))
 
 
-def show(line):
-    # 서버 메시지를 종류별로 보기 좋게 표시한다. 모르는 메시지는 원문 그대로.
-    f = line.split(SEP)
-    c = f[0]
-    text = None
-    if c == 'Success':
-        cmd = f[1]
-        if cmd == 'HELLO':
-            text = f'[접속] 프로토콜 {f[2]} 확인'
-        elif cmd == 'ID':
-            text = f'[등록] {f[2]} 님, 초기 자금 {won(f[3])}원'
-        elif cmd == 'ADMIN':
-            text = '[관리자] 관리자 모드로 접속했습니다'
-        elif cmd in ('BUY', 'SELL'):
-            kind = '매수' if cmd == 'BUY' else '매도'
-            text = f'[체결] {f[2]} {f[3]}주 {kind} @{won(f[4])}원 · 남은 현금 {won(f[5])}원'
-        elif cmd == 'PRICE':
-            text = f'[시세 #{f[2]}] ' + ' | '.join(f'{k} {won(v)}' for k, v in parse_prices(f[3]).items())
-        elif cmd == 'ME':
-            text = f'[내 계좌] 현금 {won(f[2])}원 · 보유 {f[3]} · 평가 자산 {won(f[4])}원'
-        elif cmd == 'RANK':
-            text = f'[순위] {ranking(f[2])}'
-        elif cmd == 'TO':
-            text = f'[귓속말] {f[2]}명에게 보냈습니다'
-        elif cmd == 'NOTICE':
-            text = f'[공지] {f[2]}명에게 보냈습니다'
-        elif cmd == 'START':
-            text = '[시작] 게임을 시작합니다'
-        elif cmd == 'KICK':
-            text = f'[강퇴] {f[2]} 님을 내보냈습니다'
-        elif cmd == 'CHAT':
-            if SHOW_RAW:
-                print('   <', line)
-            return                               # 내 채팅은 이미 화면에 쳤으니 따로 표시하지 않는다
-    elif c == 'Fail':
-        text = f'[실패] {f[1]}: {REASONS.get(f[2], f[2])}'
-    elif c == 'PLAYER':
-        if f[1] == 'JOIN':
-            text = f'[입장] {f[2]} 님 (현재 {f[3]}명)'
-        elif f[1] == 'LEFT':
-            text = f'[퇴장] {f[2]} 님 (현재 {f[3]}명)'
-        elif f[1] == 'HOST':
-            text = f'[방장] {f[2]} 님이 방장입니다'
-    elif c == 'GAME' and f[1] == 'START':
-        last_prices.clear()
-        text = f'===== 게임 시작: {f[2]}라운드 x {f[3]}초 =====\n[시작가] ' + price_board(parse_prices(f[4]))
-    elif c == 'GAME' and f[1] == 'END':
-        text = f'===== 게임 종료 =====\n[최종 순위] {ranking(f[2])}'
-    elif c == 'ROUND':
-        text = f'--- {f[2]}라운드 장 열림 ({f[3]}초) ---' if f[1] == 'OPEN' else f'--- {f[2]}라운드 장 마감 ---'
-    elif c == 'TICK':
-        text = f'[시세 #{f[1]}] ' + price_board(parse_prices(f[2]))
-    elif c == 'RANK':
-        text = f'[중간 순위] {ranking(f[2])}'
-    elif c == 'HALT':
-        text = f'[거래 정지] {f[1]} — {f[2]}라운드 동안 거래할 수 없습니다'
-    elif c == 'TRADE':
+def show_reply(line, f):
+    # 응답: Success|Fail:카테고리:동작:...  → 카테고리별로 표시
+    status, key, r = f[0], (f[1], f[2]), f[3:]
+    if status == 'Fail':
+        return f'[실패] {f[1]}:{f[2]} — {REASONS.get(r[0], r[0])}'
+    # CONN
+    if key == ('CONN', 'HELLO'):
+        return f'[접속] 프로토콜 {r[0]} 확인'
+    if key == ('CONN', 'ID'):
+        return f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원'
+    if key == ('CONN', 'ADMIN'):
+        return '[관리자] 관리자 모드로 접속했습니다'
+    if key == ('CONN', 'KICK'):
+        return f'[강퇴] {r[0]} 님을 내보냈습니다'
+    # GAME
+    if key == ('GAME', 'START'):
+        return '[시작] 게임을 시작합니다'
+    # TRADE
+    if key in (('TRADE', 'BUY'), ('TRADE', 'SELL')):
         kind = '매수' if f[2] == 'BUY' else '매도'
-        text = f'[알림] {f[1]} 님이 {f[3]} {f[4]}주 {kind} @{won(f[5])}원'
-    elif c == 'TO':
-        msg = line.split(SEP, 3)[3]
-        text = f'[귓속말] {f[1]} → {f[2]}: {msg}'
-    elif c == 'CHAT':
-        text = f'[채팅] {f[1]}: {line.split(SEP, 2)[2]}'
-    elif c == 'NOTICE':
-        text = f'[공지] {line.split(SEP, 1)[1]}'
-    elif c == 'KICKED':
-        text = f'[강퇴] {f[1]}'
-    print(text or line)
-    if SHOW_RAW and text:
+        return f'[체결] {r[0]} {r[1]}주 {kind} @{won(r[2])}원 · 남은 현금 {won(r[3])}원'
+    if key == ('TRADE', 'ME'):
+        return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원'
+    # MARKET
+    if key == ('MARKET', 'PRICE'):
+        return f'[시세 #{r[0]}] ' + ' | '.join(f'{k} {won(v)}' for k, v in parse_prices(r[1]).items())
+    if key == ('MARKET', 'RANK'):
+        return f'[순위] {ranking(r[0])}'
+    # MSG
+    if key == ('MSG', 'TO'):
+        return f'[귓속말] {r[0]}명에게 보냈습니다'
+    if key == ('MSG', 'NOTICE'):
+        return f'[공지] {r[0]}명에게 보냈습니다'
+    if key == ('MSG', 'ALL'):
+        return ''                                # 내 채팅은 이미 화면에 쳤으니 표시하지 않는다
+    return None
+
+
+def show_push(line, f):
+    # 푸시: 카테고리:동작:...  → 카테고리별로 표시
+    key, d = (f[0], f[1]), f[2:]
+    # CONN
+    if key == ('CONN', 'JOIN'):
+        return f'[입장] {d[0]} 님 (현재 {d[1]}명)'
+    if key == ('CONN', 'LEFT'):
+        return f'[퇴장] {d[0]} 님 (현재 {d[1]}명)'
+    if key == ('CONN', 'HOST'):
+        return f'[방장] {d[0]} 님이 방장입니다'
+    if key == ('CONN', 'KICKED'):
+        return f'[강퇴] {line.split(SEP, 2)[2]}'
+    # GAME
+    if key == ('GAME', 'START'):
+        last_prices.clear()
+        return f'===== 게임 시작: {d[0]}라운드 x {d[1]}초 =====\n[시작가] ' + price_board(parse_prices(d[2]))
+    if key == ('GAME', 'OPEN'):
+        return f'--- {d[0]}라운드 장 열림 ({d[1]}초) ---'
+    if key == ('GAME', 'CLOSE'):
+        return f'--- {d[0]}라운드 장 마감 ---'
+    if key == ('GAME', 'END'):
+        return f'===== 게임 종료 =====\n[최종 순위] {ranking(d[0])}'
+    # TRADE
+    if key == ('TRADE', 'FILL'):
+        kind = '매수' if d[1] == 'BUY' else '매도'
+        return f'[알림] {d[0]} 님이 {d[2]} {d[3]}주 {kind} @{won(d[4])}원'
+    # MARKET
+    if key == ('MARKET', 'TICK'):
+        return f'[시세 #{d[0]}] ' + price_board(parse_prices(d[1]))
+    if key == ('MARKET', 'RANK'):
+        return f'[중간 순위] {ranking(d[1])}'
+    if key == ('MARKET', 'HALT'):
+        return f'[거래 정지] {d[0]} — {d[1]}라운드에는 거래할 수 없습니다'
+    # MSG
+    if key == ('MSG', 'TO'):
+        return f'[귓속말] {d[0]} → {d[1]}: {line.split(SEP, 4)[4]}'
+    if key == ('MSG', 'ALL'):
+        return f'[채팅] {d[0]}: {line.split(SEP, 3)[3]}'
+    if key == ('MSG', 'NOTICE'):
+        return f'[공지] {line.split(SEP, 2)[2]}'
+    return None
+
+
+def show(line):
+    # 첫 단어가 Success/Fail이면 응답, 아니면 푸시. 모르는 메시지는 원문 그대로.
+    f = line.split(SEP)
+    text = show_reply(line, f) if f[0] in ('Success', 'Fail') else show_push(line, f)
+    if text:
+        print(text)
+    elif text is None:
+        print(line)
+    if SHOW_RAW and text is not None:
         print('   <', line)
 
 
@@ -162,24 +182,26 @@ def receiver(sock):
     stop.set()
 
 
-def to_protocol(msg, my_id):
-    # 사용자 입력 → 프로토콜 필드 목록. 보낼 게 없으면 None.
+def to_protocol(msg):
+    # 사용자 입력 → 프로토콜 필드 목록 [카테고리, 동작, 인자...]. 보낼 게 없으면 None.
     words = msg.split()
     cmd = words[0].lower()
-    if cmd in ('start', 'price', 'me', 'rank') and len(words) == 1:
-        return [cmd.upper()]
+    simple = {'start': ['GAME', 'START'], 'me': ['TRADE', 'ME'],
+              'price': ['MARKET', 'PRICE'], 'rank': ['MARKET', 'RANK']}
+    if cmd in simple and len(words) == 1:
+        return simple[cmd]
     if cmd in ('buy', 'sell') and len(words) == 3:
-        return [cmd.upper(), words[1].upper(), words[2]]
+        return ['TRADE', cmd.upper(), words[1].upper(), words[2]]
     if cmd == 'to' and len(words) >= 3:
-        return ['TO', words[1], msg.split(None, 2)[2]]
+        return ['MSG', 'TO', words[1], msg.split(None, 2)[2]]
     if cmd == 'notice' and len(words) >= 2:
-        return ['NOTICE', msg.split(None, 1)[1]]
+        return ['MSG', 'NOTICE', msg.split(None, 1)[1]]
     if cmd == 'kick' and len(words) == 2:
-        return ['KICK', words[1]]
+        return ['CONN', 'KICK', words[1]]
     if cmd in ('buy', 'sell', 'to', 'kick', 'notice'):
         print('형식이 맞지 않습니다. help 를 입력해 보세요.')
         return None
-    return ['CHAT', msg]                         # 그 외 입력은 방 채팅
+    return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅
 
 
 if __name__ == '__main__':
@@ -202,11 +224,11 @@ if __name__ == '__main__':
         print('서버에 연결할 수 없습니다.')
         sys.exit()
 
-    send_line(sock, 'HELLO', VERSION)              # 1) 버전 확인
+    send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
-        send_line(sock, 'ADMIN', secret)           # 2) 관리자 등록
+        send_line(sock, 'CONN', 'ADMIN', secret)           # 2) 관리자 등록
     else:
-        send_line(sock, 'ID', my_id)               # 2) 플레이어 등록
+        send_line(sock, 'CONN', 'ID', my_id)               # 2) 플레이어 등록
     Thread(target=receiver, args=(sock,), daemon=True).start()
     print(HELP)
 
@@ -220,7 +242,7 @@ if __name__ == '__main__':
         if not msg:
             continue
         if msg in ('q', 'Q'):
-            send_line(sock, 'QUIT', my_id)
+            send_line(sock, 'CONN', 'QUIT')
             break
         if msg == 'help':
             print(HELP)
@@ -228,7 +250,7 @@ if __name__ == '__main__':
         if msg.startswith('raw '):
             sock.sendall((msg[4:] + '\n').encode())
             continue
-        fields = to_protocol(msg, my_id)
+        fields = to_protocol(msg)
         if fields:
             try:
                 send_line(sock, *fields)

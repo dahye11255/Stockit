@@ -3,6 +3,10 @@
 #
 # 구조: accept 스레드 + 클라이언트마다 스레드 1개 + 라운드를 진행하는 게임 스레드 1개.
 # 공유 데이터는 lock 하나로 보호하고, 전송은 항상 lock 밖에서 한다.
+#
+# 요청 처리 순서 (msg_proc)
+#   ① 문법 해석: 카테고리:동작:인자 → protocol.parse_request
+#   ② 버전 확인 여부 → ③ 형식 오류 → ④ 권한(누가 보낼 수 있는지) → ⑤ HANDLERS 표에서 처리 함수 실행
 
 import argparse
 import logging
@@ -10,7 +14,7 @@ import time
 from socket import *
 from threading import Thread, Lock
 
-from protocol import PORT, SEP, BUFSIZE, MAX_LINE, VERSION, make_line
+from protocol import PORT, MAX_LINE, BUFSIZE, VERSION, REQUESTS, make_line, parse_request
 from game import Game, INIT_CASH
 
 MIN_PLAYERS = 2
@@ -24,9 +28,10 @@ log = logging.getLogger('sbp')
 lock = Lock()
 clients = {}         # 플레이어 {ID: 소켓} — 들어온 순서를 기억한다
 admin_sock = None    # 관리자 소켓 (한 명)
-hello_ok = set()     # 버전 확인(HELLO)을 마친 소켓
+hello_ok = set()     # 버전 확인(CONN:HELLO)을 마친 소켓
 host_id = None       # 방장 ID
 game = Game()        # 계좌·시세·게임 상태
+who_cache = {}       # 소켓 → 이름 (로그 출력용)
 
 
 # ── 보내기 ──────────────────────────────────────────
@@ -42,7 +47,7 @@ def name_of(cs):
 
 
 def send(cs, *fields):
-    # 한 소켓에 한 줄 보내고 로그에 남긴다.
+    # 한 소켓에 한 줄 보내고 로그에 남긴다. (1:1 전송)
     line = make_line(*fields)
     try:
         cs.sendall(line)
@@ -51,8 +56,16 @@ def send(cs, *fields):
     log.info('SEND %-8s %s', who_cache.get(cs, '?'), line.decode().rstrip())
 
 
+def ok(cs, cat, act, *results):
+    send(cs, 'Success', cat, act, *results)
+
+
+def fail(cs, cat, act, reason):
+    send(cs, 'Fail', cat, act, reason)
+
+
 def broadcast(targets, *fields):
-    # targets = [(이름, 소켓), ...] — 공지도 시세도 소켓마다 하나씩 보낸다.
+    # targets = [(이름, 소켓), ...] — 여러 명·전체 전송도 소켓마다 하나씩 보낸다.
     line = make_line(*fields)
     for _, s in targets:
         try:
@@ -64,9 +77,6 @@ def broadcast(targets, *fields):
         log.info('SEND %-8s %s', names, line.decode().rstrip())
 
 
-who_cache = {}       # 소켓 → 이름 (로그 출력용, lock 없이 읽기 위해 따로 둔다)
-
-
 def everyone(exclude=None):
     # 플레이어 전원 + 관리자 (lock 안에서 호출)
     out = [(n, s) for n, s in clients.items() if s is not exclude]
@@ -75,29 +85,27 @@ def everyone(exclude=None):
     return out
 
 
-# ── 접속·등록 ───────────────────────────────────────
+# ═══ CONN 접속·등록 ══════════════════════════════════
 
-def handle_hello(cs, tokens):
-    # HELLO:SBP/1.0 — 버전이 다르면 연결을 끊는다(False).
-    if len(tokens) == 2 and tokens[1] == VERSION:
+def conn_hello(cs, me, args):
+    # CONN:HELLO:SBP/1.0 — 버전이 다르면 연결을 끊는다(False).
+    if args == [VERSION]:
         with lock:
             hello_ok.add(cs)
-        send(cs, 'Success', 'HELLO', VERSION)
+        ok(cs, 'CONN', 'HELLO', VERSION)
         return True
-    send(cs, 'Fail', 'HELLO', 'Version_Mismatch')
+    fail(cs, 'CONN', 'HELLO', 'Version_Mismatch')
     return False
 
 
-def handle_id(cs, tokens):
+def conn_id(cs, me, args):
+    # CONN:ID:kim — 플레이어 등록. 첫 등록자가 방장.
     global host_id
-    if len(tokens) != 2 or not tokens[1] or ' ' in tokens[1] or ',' in tokens[1] or tokens[1] == 'admin':
-        send(cs, 'Fail', 'ID', 'Bad_Format')
-        return
-    name = tokens[1]
+    name = args[0]
+    if ' ' in name or ',' in name or name == 'admin':
+        return fail(cs, 'CONN', 'ID', 'Bad_Format')
     with lock:
-        if name_of(cs) != '?':
-            reason = 'Already_Reg'
-        elif game.state != 'WAITING':
+        if game.state != 'WAITING':
             reason = 'Game_Running'
         elif name in clients:
             reason = 'ID_Taken'
@@ -112,21 +120,19 @@ def handle_id(cs, tokens):
             count = len(clients)
             targets = everyone(exclude=cs)
     if reason:
-        send(cs, 'Fail', 'ID', reason)
-        return
-    send(cs, 'Success', 'ID', name, INIT_CASH)
+        return fail(cs, 'CONN', 'ID', reason)
+    ok(cs, 'CONN', 'ID', name, INIT_CASH)
     if is_host:
-        send(cs, 'PLAYER', 'HOST', name)
-    broadcast(targets, 'PLAYER', 'JOIN', name, count)
+        send(cs, 'CONN', 'HOST', name)
+    broadcast(targets, 'CONN', 'JOIN', name, count)
 
 
-def handle_admin(cs, tokens):
+def conn_admin(cs, me, args):
+    # CONN:ADMIN:비밀번호 — 관리자 등록 (한 명만)
     global admin_sock
     with lock:
-        if len(tokens) != 2 or tokens[1] != ADMIN_PW:
+        if args[0] != ADMIN_PW:
             reason = 'Wrong_Password'
-        elif name_of(cs) != '?':
-            reason = 'Already_Reg'
         elif admin_sock is not None:
             reason = 'Already_Admin'
         else:
@@ -134,13 +140,31 @@ def handle_admin(cs, tokens):
             admin_sock = cs
             who_cache[cs] = 'admin'
     if reason:
-        send(cs, 'Fail', 'ADMIN', reason)
-    else:
-        send(cs, 'Success', 'ADMIN')
+        return fail(cs, 'CONN', 'ADMIN', reason)
+    ok(cs, 'CONN', 'ADMIN')
+
+
+def conn_quit(cs, me, args):
+    # CONN:QUIT — 응답 없이 연결 종료. 실제 정리는 remove_client.
+    return False
+
+
+def conn_kick(cs, me, args):
+    # CONN:KICK:lee — (관리자) 강퇴 대상에게 사유를 보내고 연결을 끊는다.
+    with lock:
+        target = clients.get(args[0])
+    if target is None:
+        return fail(cs, 'CONN', 'KICK', 'No_Such_User')
+    send(target, 'CONN', 'KICKED', '관리자에 의해 퇴장')
+    try:
+        target.shutdown(SHUT_RDWR)                 # 그 사람 스레드의 recv가 끝나며 remove_client가 정리
+    except OSError:
+        pass
+    ok(cs, 'CONN', 'KICK', args[0])
 
 
 def remove_client(cs):
-    # 어떻게 끝나든 정리는 여기 한 곳에서 한다.
+    # 어떻게 끝나든(QUIT·강퇴·끊김) 정리는 여기 한 곳에서 한다.
     global host_id, admin_sock
     name, new_host, targets, count = None, None, [], 0
     with lock:
@@ -167,14 +191,15 @@ def remove_client(cs):
         pass
     log.info('퇴장 %s', name or '(미등록)')
     if name and name != 'admin':
-        broadcast(targets, 'PLAYER', 'LEFT', name, count)
+        broadcast(targets, 'CONN', 'LEFT', name, count)
         if new_host:
-            broadcast(targets, 'PLAYER', 'HOST', new_host)
+            broadcast(targets, 'CONN', 'HOST', new_host)
 
 
-# ── 게임 ────────────────────────────────────────────
+# ═══ GAME 게임 진행 ══════════════════════════════════
 
-def handle_start(cs, me):
+def game_start(cs, me, args):
+    # GAME:START — 방장만, 2명 이상일 때
     with lock:
         if me != host_id:
             reason = 'Not_Host'
@@ -186,9 +211,8 @@ def handle_start(cs, me):
             reason = None
             game.state = 'RUNNING'
     if reason:
-        send(cs, 'Fail', 'START', reason)
-        return
-    send(cs, 'Success', 'START')
+        return fail(cs, 'GAME', 'START', reason)
+    ok(cs, 'GAME', 'START')
     Thread(target=game_loop, daemon=True).start()
 
 
@@ -204,7 +228,7 @@ def game_loop():
             game.round_no = n
             game.market_open = True
             targets = everyone()
-        broadcast(targets, 'ROUND', 'OPEN', n, ROUND_SEC)
+        broadcast(targets, 'GAME', 'OPEN', n, ROUND_SEC)
 
         time.sleep(ROUND_SEC)
 
@@ -214,11 +238,11 @@ def game_loop():
             tick = game.market.price_text()
             top3 = game.ranking_text(top=3)
             targets = everyone()
-        broadcast(targets, 'ROUND', 'CLOSE', n)
-        broadcast(targets, 'TICK', n, tick)
+        broadcast(targets, 'GAME', 'CLOSE', n)
+        broadcast(targets, 'MARKET', 'TICK', n, tick)
         for code in sorted(halted):
-            broadcast(targets, 'HALT', code, n + 1)
-        broadcast(targets, 'RANK', n, top3)
+            broadcast(targets, 'MARKET', 'HALT', code, n + 1)
+        broadcast(targets, 'MARKET', 'RANK', n, top3)
 
     with lock:
         game.state = 'ENDED'
@@ -227,107 +251,115 @@ def game_loop():
     broadcast(targets, 'GAME', 'END', final)      # 정산(SETTLE)은 다음 단계에서 추가
 
 
-def handle_order(cs, me, code, tokens):
-    # BUY:HANB:10 / SELL:HANB:5
-    if len(tokens) != 3:
-        send(cs, 'Fail', code, 'Bad_Format')
-        return
-    stock = tokens[1].upper()
+# ═══ TRADE 매매·내 계좌 ══════════════════════════════
+
+def trade_order(cs, me, args, act):
+    # TRADE:BUY:HANB:10 / TRADE:SELL:HANB:5
+    stock = args[0].upper()
     try:
-        qty = int(tokens[2])
+        qty = int(args[1])
     except ValueError:
-        send(cs, 'Fail', code, 'Bad_Format')
-        return
+        return fail(cs, 'TRADE', act, 'Bad_Format')
     with lock:
-        if code == 'BUY':
-            ok, result = game.buy(me, stock, qty)
+        if act == 'BUY':
+            success, result = game.buy(me, stock, qty)
         else:
-            ok, result = game.sell(me, stock, qty)
+            success, result = game.sell(me, stock, qty)
         targets = everyone(exclude=cs)
-    if not ok:
-        send(cs, 'Fail', code, result)
-        return
+    if not success:
+        return fail(cs, 'TRADE', act, result)
     price, cash = result
-    send(cs, 'Success', code, stock, qty, price, cash)
-    broadcast(targets, 'TRADE', me, code, stock, qty, price)
+    ok(cs, 'TRADE', act, stock, qty, price, cash)
+    broadcast(targets, 'TRADE', 'FILL', me, act, stock, qty, price)
 
 
-def handle_query(cs, me, code):
-    # PRICE / ME / RANK — 조회만 한다.
+def trade_buy(cs, me, args):
+    return trade_order(cs, me, args, 'BUY')
+
+
+def trade_sell(cs, me, args):
+    return trade_order(cs, me, args, 'SELL')
+
+
+def trade_me(cs, me, args):
+    # TRADE:ME — 현금 · 보유 종목 · 평가 자산
     with lock:
-        if code == 'PRICE':
-            fields = (game.round_no, game.market.price_text())
-        elif code == 'ME':
-            acc = game.accounts[me]
-            fields = (acc.cash, acc.holdings_text(), acc.value(game.market.prices))
-        else:
-            fields = (game.ranking_text(),)
-    send(cs, 'Success', code, *fields)
+        acc = game.accounts[me]
+        fields = (acc.cash, acc.holdings_text(), acc.value(game.market.prices))
+    ok(cs, 'TRADE', 'ME', *fields)
 
 
-# ── 통신 (귓속말·채팅·공지·강퇴) ─────────────────────
+# ═══ MARKET 시세·순위 ════════════════════════════════
 
-def handle_to(cs, me, line):
-    # TO:lee:내용  /  TO:lee,park:내용 — 지정한 사람들 소켓에 하나씩 보낸다.
-    parts = line.split(SEP, 2)                     # 내용에 ':'가 있어도 되도록 두 번만 자른다
-    if len(parts) != 3 or not parts[1] or not parts[2]:
-        send(cs, 'Fail', 'TO', 'Bad_Format')
-        return
-    names = list(dict.fromkeys(n for n in parts[1].split(',') if n))   # 중복 제거, 순서 유지
+def market_price(cs, me, args):
+    with lock:
+        fields = (game.round_no, game.market.price_text())
+    ok(cs, 'MARKET', 'PRICE', *fields)
+
+
+def market_rank(cs, me, args):
+    with lock:
+        text = game.ranking_text()
+    ok(cs, 'MARKET', 'RANK', text)
+
+
+# ═══ MSG 메시지 (1:1 · 여러 명 · 전체 · 공지) ═══════════
+
+def msg_to(cs, me, args):
+    # MSG:TO:lee:본문 / MSG:TO:lee,park:본문 — 지정한 사람들 소켓에 하나씩 보낸다.
+    names = list(dict.fromkeys(n for n in args[0].split(',') if n))   # 중복 제거, 순서 유지
     with lock:
         missing = [n for n in names if n not in clients]
         targets = [(n, clients[n]) for n in names if n in clients]
     if missing or not names:
-        send(cs, 'Fail', 'TO', 'No_Such_User')     # 한 명이라도 없으면 아무에게도 안 보낸다
-        return
-    broadcast(targets, 'TO', me, ','.join(names), parts[2])
-    send(cs, 'Success', 'TO', len(targets))
+        return fail(cs, 'MSG', 'TO', 'No_Such_User')   # 한 명이라도 없으면 아무에게도 안 보낸다
+    broadcast(targets, 'MSG', 'TO', me, ','.join(names), args[1])
+    ok(cs, 'MSG', 'TO', len(targets))
 
 
-def handle_chat(cs, me, line):
-    parts = line.split(SEP, 1)
-    if len(parts) != 2 or not parts[1]:
-        send(cs, 'Fail', 'CHAT', 'Bad_Format')
-        return
+def msg_all(cs, me, args):
+    # MSG:ALL:본문 — 방 채팅, 본인 외 전원(관리자 포함)
     with lock:
         targets = everyone(exclude=cs)
-    broadcast(targets, 'CHAT', me, parts[1])
-    send(cs, 'Success', 'CHAT')
+    broadcast(targets, 'MSG', 'ALL', me, args[0])
+    ok(cs, 'MSG', 'ALL')
 
 
-def handle_notice(cs, line):
-    parts = line.split(SEP, 1)
-    if len(parts) != 2 or not parts[1]:
-        send(cs, 'Fail', 'NOTICE', 'Bad_Format')
-        return
+def msg_notice(cs, me, args):
+    # MSG:NOTICE:본문 — (관리자) 플레이어 전원에게 공지
     with lock:
         targets = list(clients.items())
-    broadcast(targets, 'NOTICE', parts[1])
-    send(cs, 'Success', 'NOTICE', len(targets))
+    broadcast(targets, 'MSG', 'NOTICE', args[0])
+    ok(cs, 'MSG', 'NOTICE', len(targets))
 
 
-def handle_kick(cs, tokens):
-    if len(tokens) != 2:
-        send(cs, 'Fail', 'KICK', 'Bad_Format')
-        return
-    with lock:
-        target = clients.get(tokens[1])
-    if target is None:
-        send(cs, 'Fail', 'KICK', 'No_Such_User')
-        return
-    send(target, 'KICKED', '관리자에 의해 퇴장')
-    try:
-        target.shutdown(SHUT_RDWR)                 # 그 사람 스레드의 recv가 끝나며 remove_client가 정리
-    except OSError:
-        pass
-    send(cs, 'Success', 'KICK', tokens[1])
+# ═══ 요청 처리 ═══════════════════════════════════════
+
+# (카테고리, 동작) → 처리 함수.  protocol.REQUESTS 와 같은 목록이어야 한다.
+HANDLERS = {
+    ('CONN', 'HELLO'): conn_hello, ('CONN', 'ID'): conn_id, ('CONN', 'ADMIN'): conn_admin,
+    ('CONN', 'QUIT'): conn_quit, ('CONN', 'KICK'): conn_kick,
+    ('GAME', 'START'): game_start,
+    ('TRADE', 'BUY'): trade_buy, ('TRADE', 'SELL'): trade_sell, ('TRADE', 'ME'): trade_me,
+    ('MARKET', 'PRICE'): market_price, ('MARKET', 'RANK'): market_rank,
+    ('MSG', 'TO'): msg_to, ('MSG', 'ALL'): msg_all, ('MSG', 'NOTICE'): msg_notice,
+}
+assert HANDLERS.keys() == REQUESTS.keys(), '명세(REQUESTS)와 처리 함수(HANDLERS)가 다릅니다'
 
 
-# ── 메시지 처리 ─────────────────────────────────────
-
-PLAYER_CMDS = {'START', 'BUY', 'SELL', 'PRICE', 'ME', 'RANK'}
-ADMIN_CMDS = {'NOTICE', 'KICK'}
-COMMON_CMDS = {'TO', 'CHAT'}
+def role_error(role, me):
+    # 보낼 수 있는 사람인지 확인. 문제 없으면 None.
+    if role in ('hello', 'any'):
+        return None
+    if role == 'guest':
+        return 'Already_Reg' if me != '?' else None
+    if me == '?':
+        return 'Need_ID'
+    if role == 'admin' and me != 'admin':
+        return 'Not_Admin'
+    if role == 'player' and me == 'admin':
+        return 'Not_Player'
+    return None
 
 
 def msg_proc(cs, line):
@@ -335,45 +367,23 @@ def msg_proc(cs, line):
     if not line:
         return True
     log.info('RECV %-8s %s', who_cache.get(cs, '?'), line)
-    tokens = line.split(SEP)
-    code = tokens[0].upper()
+    cat, act, args, err = parse_request(line)                 # ① 문법 해석
 
-    if code == 'HELLO':
-        return handle_hello(cs, tokens)
+    if (cat, act) == ('CONN', 'HELLO'):
+        return conn_hello(cs, None, [] if err else args)
     with lock:
         hello = cs in hello_ok
         me = name_of(cs)
-    if not hello:
-        send(cs, 'Fail', code, 'Need_Hello')
-    elif code == 'ID':
-        handle_id(cs, tokens)
-    elif code == 'ADMIN':
-        handle_admin(cs, tokens)
-    elif code == 'QUIT':
-        return False                              # 실제 정리는 remove_client
-    elif code not in PLAYER_CMDS | ADMIN_CMDS | COMMON_CMDS:
-        send(cs, 'Fail', code, 'Unknown_Command')
-    elif me == '?':
-        send(cs, 'Fail', code, 'Need_ID')
-    elif code in ADMIN_CMDS and me != 'admin':
-        send(cs, 'Fail', code, 'Not_Admin')
-    elif code in PLAYER_CMDS and me == 'admin':
-        send(cs, 'Fail', code, 'Not_Player')
-    elif code == 'START':
-        handle_start(cs, me)
-    elif code in ('BUY', 'SELL'):
-        handle_order(cs, me, code, tokens)
-    elif code in ('PRICE', 'ME', 'RANK'):
-        handle_query(cs, me, code)
-    elif code == 'TO':
-        handle_to(cs, me, line)
-    elif code == 'CHAT':
-        handle_chat(cs, me, line)
-    elif code == 'NOTICE':
-        handle_notice(cs, line)
-    elif code == 'KICK':
-        handle_kick(cs, tokens)
-    return True
+    if not hello:                                              # ② 버전 확인이 먼저
+        reason = 'Need_Hello'
+    elif err:                                                  # ③ 없는 명령 · 형식 오류
+        reason = err
+    else:                                                      # ④ 권한
+        reason = role_error(REQUESTS[(cat, act)][0], me)
+    if reason:
+        fail(cs, cat, act, reason)
+        return True
+    return HANDLERS[(cat, act)](cs, me, args) is not False     # ⑤ 처리
 
 
 def client_com(cs):
