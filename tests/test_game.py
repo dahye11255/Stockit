@@ -5,6 +5,7 @@ import random
 import unittest
 
 from game import Game, INIT_CASH
+from news import News
 
 
 def running_game():
@@ -98,6 +99,69 @@ class TestMarket(unittest.TestCase):
         g.buy('kim', 'HANB', 10)
         g.market.prices['HANB'] = 80_000
         self.assertEqual(g.ranking(), [('kim', 1_100_000), ('lee', 1_000_000)])
+
+
+class TestNews(unittest.TestCase):
+    def test_round3_always_news_and_hint(self):
+        # 3라운드는 뉴스가 반드시 있고, 힌트 받을 사람이 정해진다
+        g = running_game()
+        hint_to = g.open_round(3)
+        self.assertIsNotNone(g.news)
+        self.assertIn(hint_to, ('kim', 'lee'))
+
+    def test_no_hint_on_normal_round(self):
+        g = running_game()
+        for n in (1, 2, 4, 5):
+            self.assertIsNone(g.open_round(n))
+
+    def test_news_applied_at_close(self):
+        g = running_game()
+        g.news = News('HANB', 'GOOD', 0.10, '한빛전자 수주')
+        result = g.close_round()
+        self.assertEqual(g.market.prices['HANB'], 77_000)
+        self.assertEqual(result['news'].code, 'HANB')
+        self.assertIsNone(g.news)                                      # 한 번 쓰면 사라짐
+
+    def test_delist_news_wipes_holdings(self):
+        g = running_game()
+        g.buy('kim', 'STAR', 10)
+        g.news = News('STAR', 'DELIST', -1.0, '별빛게임즈 감사의견 거절')
+        result = g.close_round()
+        self.assertEqual(result['delisted'], [('STAR', '상장폐지 사유 발생')])
+        self.assertEqual(g.market.prices['STAR'], 0)
+        self.assertNotIn('STAR', g.accounts['kim'].holdings)          # 보유 주식 소멸
+        self.assertNotIn('STAR', result['halted'])                      # 정지가 아니라 폐지
+        g.market_open = True
+        self.assertEqual(g.buy('kim', 'STAR', 1), (False, 'Delisted'))
+
+    def test_delist_below_half(self):
+        g = running_game()
+        g.market.prices['BADA'] = 4_200                                 # 시작가 8,000의 52.5%
+        g.news = News('BADA', 'BAD', -0.10, '바다해운 좌초')            # → 3,780 (50% 미만)
+        result = g.close_round()
+        self.assertIn(('BADA', '주가가 시작가의 50% 미만으로 하락'), result['delisted'])
+
+    def test_reason_for_big_move_without_news(self):
+        g = running_game()
+        g.buy('kim', 'BADA', 100)                                       # 순매수 → +3% 이상
+        result = g.close_round()
+        codes = [c for c, _, _ in result['reasons']]
+        self.assertIn('BADA', codes)
+        text = [t for c, _, t in result['reasons'] if c == 'BADA'][0]
+        self.assertIn('순매수 100주', text)
+
+    def test_admin_event(self):
+        g = running_game()
+        self.assertEqual(g.set_event('HANB', '-12', '공장 화재'), (True, 1))
+        self.assertEqual(g.news.rate, -0.12)
+        self.assertEqual(g.news.text, '한빛전자 공장 화재')
+        self.assertEqual(g.set_event('HANB', '0', 'x'), (False, 'Bad_Rate'))
+        self.assertEqual(g.set_event('HANB', '99', 'x'), (False, 'Bad_Rate'))
+        self.assertEqual(g.set_event('HANB', 'abc', 'x'), (False, 'Bad_Rate'))
+        self.assertEqual(g.set_event('ABCD', '10', 'x'), (False, 'No_Such_Stock'))
+        self.assertTrue(g.set_event('STAR', 'delist', '감사의견 거절')[0])
+        g.market_open = False
+        self.assertEqual(g.set_event('HANB', '10', 'x'), (False, 'Not_Running'))
 
 
 if __name__ == '__main__':

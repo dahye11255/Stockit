@@ -16,7 +16,7 @@
 #
 # ■ 카테고리
 #   CONN   접속·등록      GAME   게임 진행      TRADE  매매·내 계좌
-#   MARKET 시세·순위      NEWS   뉴스(다음 단계) MSG    메시지
+#   MARKET 시세·순위      NEWS   뉴스·힌트      MSG    메시지
 
 VERSION = 'SBP/1.0'  # 프로토콜 버전 — 접속 첫 메시지 CONN:HELLO:SBP/1.0 으로 확인한다
 HOST = '127.0.0.1'   # 클라이언트가 접속할 서버 주소 (같은 컴퓨터)
@@ -46,6 +46,8 @@ REQUESTS = {
     # MARKET 시세·순위
     ('MARKET', 'PRICE'): ('user',   0, False),   # MARKET:PRICE
     ('MARKET', 'RANK'):  ('user',   0, False),   # MARKET:RANK
+    # NEWS 뉴스
+    ('NEWS', 'EVENT'):   ('admin',  2, True),    # NEWS:EVENT:HANB:-12:공장 화재  (변동률 % 또는 DELIST)
     # MSG 메시지
     ('MSG', 'TO'):       ('user',   1, True),    # MSG:TO:lee,park:본문
     ('MSG', 'ALL'):      ('user',   0, True),    # MSG:ALL:본문
@@ -56,7 +58,8 @@ REQUESTS = {
 #   CONN   JOIN:이름:인원  LEFT:이름:인원  HOST:이름  KICKED:사유
 #   GAME   START:라운드수:초:시작가  OPEN:회차:초  CLOSE:회차  END:최종순위
 #   TRADE  FILL:누가:BUY|SELL:종목:수량:체결가
-#   MARKET TICK:회차:시세  RANK:회차:상위3  HALT:종목:정지회차
+#   MARKET TICK:회차:시세  RANK:회차:상위3  HALT:종목:정지회차  DELIST:종목:사유
+#   NEWS   BREAK:종목:변동률|DELIST:기사   HINT:종목:UP|DOWN|DELIST:소문(1명)   REASON:종목:변동률:이유
 #   MSG    TO:보낸이:받는이들:본문  ALL:보낸이:본문  NOTICE:본문
 
 

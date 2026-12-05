@@ -1,7 +1,9 @@
-# game.py — 게임 계산 (계좌·시세·매수/매도·순위)
+# game.py — 게임 계산 (계좌·시세·매수/매도·순위·뉴스·상장폐지)
 # 소켓을 전혀 모르는 순수 로직이다. 스레드 보호(Lock)는 이 객체를 쓰는 server.py가 맡는다.
 
 import random
+
+import news as newsmod
 
 INIT_CASH = 1_000_000
 
@@ -17,6 +19,11 @@ RANDOM_RANGE = 0.02      # 기본 무작위 변동 ±2%
 VOLUME_EFFECT = 0.0005   # 순매수 1주당 +0.05%
 LIMIT = 0.05             # 뉴스 없는 종목의 한 라운드 변동 한도 ±5%
 HALT_RATE = -0.10        # 한 라운드에 이만큼 이상 떨어지면 다음 라운드 거래 정지
+NEWS_EVERY = 3           # 3·6·9… 라운드는 뉴스 확정 + 한 명에게 힌트
+NEWS_CHANCE = 0.30       # 그 외 라운드의 뉴스 확률
+REASON_RATE = 0.03       # 뉴스 없이 3% 이상 움직이면 이유(REASON)를 알린다
+DELIST_LINE = 0.50       # 시작가의 50% 미만이면 상장폐지
+EVENT_LIMIT = 50         # 관리자 EVENT 변동률 한도 ±50%
 
 
 class Account:
@@ -43,6 +50,7 @@ class Market:
         self.prices = {code: start for code, (_, start) in STOCKS.items()}
         self.net_volume = {code: 0 for code in STOCKS}   # 이번 라운드 순매수 수량(매수 − 매도)
         self.halted = set()                               # 이번 라운드 거래 정지 종목
+        self.delisted = set()                             # 상장폐지 종목 (가격 0, 거래 불가)
         self.rng = rng or random.Random()
 
     def record(self, code, qty):
@@ -55,6 +63,9 @@ class Market:
         # 돌려주는 값: {종목코드: 변동률}, 다음 라운드 거래 정지 종목 집합
         rates = {}
         for code in STOCKS:
+            if code in self.delisted:                                    # 상장폐지 종목은 계산하지 않는다
+                rates[code] = 0.0
+                continue
             if news and news[0] == code:
                 rate = news[1]
             else:
@@ -63,8 +74,12 @@ class Market:
             self.prices[code] = int(round(self.prices[code] * (1 + rate), -1))  # 10원 단위
             rates[code] = rate
         self.net_volume = {code: 0 for code in STOCKS}                  # 거래량 초기화
-        self.halted = {code for code, r in rates.items() if r <= HALT_RATE}  # 급락 → 다음 라운드 정지
+        self.halted = {c for c, r in rates.items() if r <= HALT_RATE} - self.delisted  # 급락 → 다음 라운드 정지
         return rates, set(self.halted)
+
+    def listed(self):
+        # 아직 상장된 종목 코드들
+        return [c for c in STOCKS if c not in self.delisted]
 
     def price_text(self):
         # 프로토콜용 시세 문자열.  예) HANB=70500,NURI=31800,...
@@ -79,6 +94,9 @@ class Game:
         self.state = 'WAITING'      # WAITING → RUNNING → ENDED
         self.round_no = 0
         self.market_open = False
+        self.rng = self.market.rng
+        self.start_prices = dict(self.market.prices)
+        self.news = None            # 이번 라운드에 터질 뉴스 (장 마감 때 발표·반영)
 
     def add_player(self, name):
         self.accounts[name] = Account(name)
@@ -93,6 +111,8 @@ class Game:
             return 'No_Such_Stock'
         if qty <= 0:
             return 'Bad_Qty'
+        if code in self.market.delisted:
+            return 'Delisted'
         if code in self.market.halted:
             return 'Halted'
         return None
@@ -137,3 +157,71 @@ class Game:
         # 프로토콜용 순위 문자열.  예) kim=1031000,lee=998000
         rows = self.ranking()[:top] if top else self.ranking()
         return ','.join(f'{n}={v}' for n, v in rows) or '-'
+
+    # ── 라운드 진행 (뉴스 · 상장폐지 · 이유) ─────────────────
+
+    def open_round(self, n):
+        # n라운드 장을 연다. 이번 라운드 뉴스를 미리 정하고, 힌트를 받을 사람 이름을 돌려준다(없으면 None).
+        self.round_no = n
+        self.market_open = True
+        must = n % NEWS_EVERY == 0
+        self.news = None
+        if must or self.rng.random() < NEWS_CHANCE:
+            self.news = newsmod.random_news(self.rng, self.market.listed())
+        if must and self.news and self.accounts:
+            return self.rng.choice(sorted(self.accounts))
+        return None
+
+    def set_event(self, code, rate_text, text):
+        # (관리자) 이번 라운드 뉴스를 직접 정한다.  rate_text: '-12', '+10', 'DELIST'
+        # 성공: (True, 회차)  실패: (False, 이유 코드)
+        if self.state != 'RUNNING' or not self.market_open:
+            return False, 'Not_Running'
+        if code not in STOCKS:
+            return False, 'No_Such_Stock'
+        if code in self.market.delisted:
+            return False, 'Delisted'
+        if rate_text.upper() == 'DELIST':
+            kind, rate = 'DELIST', -1.0
+        else:
+            try:
+                pct = int(rate_text)
+            except ValueError:
+                return False, 'Bad_Rate'
+            if pct == 0 or abs(pct) > EVENT_LIMIT:
+                return False, 'Bad_Rate'
+            kind, rate = ('GOOD' if pct > 0 else 'BAD'), pct / 100
+        self.news = newsmod.News(code, kind, rate, newsmod.headline(code, text))
+        return True, self.round_no
+
+    def close_round(self):
+        # 장 마감: 뉴스 반영 → 새 시세 → 상장폐지 → 거래 정지 → 이유.  발표할 내용을 dict로 돌려준다.
+        self.market_open = False
+        news = self.news
+        volume = dict(self.market.net_volume)                 # 초기화되기 전에 이유 계산용으로 보관
+        rates, _ = self.market.next_prices((news.code, news.rate) if news else None)
+
+        delisted = []
+        if news and news.kind == 'DELIST':
+            delisted.append((news.code, '상장폐지 사유 발생'))
+        for code in self.market.listed():
+            if code not in dict(delisted) and self.market.prices[code] < self.start_prices[code] * DELIST_LINE:
+                delisted.append((code, '주가가 시작가의 50% 미만으로 하락'))
+        for code, _ in delisted:
+            self._delist(code)
+        self.market.halted -= self.market.delisted
+
+        reasons = []
+        for code in self.market.listed():
+            if (not news or code != news.code) and abs(rates[code]) >= REASON_RATE:
+                reasons.append((code, rates[code], newsmod.reason(self.rng, code, rates[code], volume[code])))
+
+        self.news = None
+        return {'news': news, 'delisted': delisted, 'reasons': reasons, 'halted': sorted(self.market.halted)}
+
+    def _delist(self, code):
+        # 상장폐지: 가격 0, 모든 보유 주식 소멸
+        self.market.delisted.add(code)
+        self.market.prices[code] = 0
+        for acc in self.accounts.values():
+            acc.holdings.pop(code, None)

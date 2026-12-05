@@ -22,6 +22,7 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Not_Running': '게임이 시작되지 않았습니다', 'Market_Closed': '장이 마감됐습니다',
     'No_Such_Stock': '없는 종목입니다', 'Bad_Qty': '수량은 1 이상이어야 합니다', 'No_Cash': '현금이 부족합니다',
     'No_Stock': '보유 수량이 부족합니다', 'Halted': '거래 정지된 종목입니다', 'No_Such_User': '없는 사용자가 있습니다',
+    'Delisted': '상장폐지된 종목입니다', 'Bad_Rate': '변동률은 -50~50 사이 정수(0 제외) 또는 DELIST입니다',
 }
 
 HELP = """명령어
@@ -31,6 +32,7 @@ HELP = """명령어
   [메시지] to lee 내용 / to lee,park 내용   귓속말(1명 · 여러 명)
           그냥 입력                  방 채팅
   [관리자] notice 내용 / kick lee     공지 · 강퇴
+          event HANB -12 공장 화재     이번 라운드 뉴스 지정 (변동률 % 또는 DELIST)
   raw TRADE:BUY:HANB:10   프로토콜 원문 그대로 전송(테스트용)
   help / q                도움말 · 종료"""
 
@@ -53,7 +55,9 @@ def price_board(prices):
     parts = []
     for code, p in prices.items():
         prev = last_prices.get(code)
-        if prev:
+        if p == 0:
+            parts.append(f'{code} 상장폐지')
+        elif prev:
             rate = (p - prev) / prev * 100
             mark = '▲' if rate > 0 else ('▼' if rate < 0 else '')
             parts.append(f'{code} {won(p)}({mark}{abs(rate):.1f}%)')
@@ -93,9 +97,12 @@ def show_reply(line, f):
         return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원'
     # MARKET
     if key == ('MARKET', 'PRICE'):
-        return f'[시세 #{r[0]}] ' + ' | '.join(f'{k} {won(v)}' for k, v in parse_prices(r[1]).items())
+        return f'[시세 #{r[0]}] ' + ' | '.join(f'{k} {won(v) if v else "상장폐지"}' for k, v in parse_prices(r[1]).items())
     if key == ('MARKET', 'RANK'):
         return f'[순위] {ranking(r[0])}'
+    # NEWS
+    if key == ('NEWS', 'EVENT'):
+        return f'[뉴스 예약] {r[0]}라운드 장 마감 때 속보로 발표됩니다'
     # MSG
     if key == ('MSG', 'TO'):
         return f'[귓속말] {r[0]}명에게 보냈습니다'
@@ -137,8 +144,18 @@ def show_push(line, f):
         return f'[시세 #{d[0]}] ' + price_board(parse_prices(d[1]))
     if key == ('MARKET', 'RANK'):
         return f'[중간 순위] {ranking(d[1])}'
+    if key == ('MARKET', 'DELIST'):
+        return f'[상장폐지] {d[0]} — {line.split(SEP, 3)[3]} · 보유 주식은 모두 사라집니다'
     if key == ('MARKET', 'HALT'):
         return f'[거래 정지] {d[0]} — {d[1]}라운드에는 거래할 수 없습니다'
+    # NEWS
+    if key == ('NEWS', 'BREAK'):
+        rate = '상장폐지' if d[1] == 'DELIST' else f'{d[1]}%'
+        return f'[속보] {line.split(SEP, 4)[4]} → {d[0]} {rate}'
+    if key == ('NEWS', 'HINT'):
+        return f'[힌트] {line.split(SEP, 4)[4]} (나에게만 온 정보)'
+    if key == ('NEWS', 'REASON'):
+        return f'[이유] {d[0]} {d[1]}% — {line.split(SEP, 4)[4]}'
     # MSG
     if key == ('MSG', 'TO'):
         return f'[귓속말] {d[0]} → {d[1]}: {line.split(SEP, 4)[4]}'
@@ -198,7 +215,9 @@ def to_protocol(msg):
         return ['MSG', 'NOTICE', msg.split(None, 1)[1]]
     if cmd == 'kick' and len(words) == 2:
         return ['CONN', 'KICK', words[1]]
-    if cmd in ('buy', 'sell', 'to', 'kick', 'notice'):
+    if cmd == 'event' and len(words) >= 4:
+        return ['NEWS', 'EVENT', words[1].upper(), words[2].upper(), msg.split(None, 3)[3]]
+    if cmd in ('buy', 'sell', 'to', 'kick', 'notice', 'event'):
         print('형식이 맞지 않습니다. help 를 입력해 보세요.')
         return None
     return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅

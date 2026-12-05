@@ -10,6 +10,7 @@
 
 import argparse
 import logging
+import news as newsmod
 import time
 from socket import *
 from threading import Thread, Lock
@@ -217,7 +218,7 @@ def game_start(cs, me, args):
 
 
 def game_loop():
-    # 게임 스레드: 장 열림 → sleep → (lock 안에서) 장 마감 + 시세 계산 → 발표 → 반복
+    # 게임 스레드: 장 열림(+힌트) → sleep → (lock 안에서) 장 마감·시세·뉴스·상장폐지 계산 → 발표 → 반복
     with lock:
         targets = everyone()
         prices = game.market.price_text()
@@ -225,30 +226,45 @@ def game_loop():
 
     for n in range(1, ROUNDS + 1):
         with lock:
-            game.round_no = n
-            game.market_open = True
+            hint_to = game.open_round(n)               # 이번 라운드 뉴스를 미리 정한다
+            hint_news = game.news
+            hint_sock = clients.get(hint_to)
             targets = everyone()
         broadcast(targets, 'GAME', 'OPEN', n, ROUND_SEC)
+        if hint_sock:                                   # 3·6·9라운드: 무작위 한 명에게만 힌트 (1:1)
+            direction, text = newsmod.hint(hint_news)
+            send(hint_sock, 'NEWS', 'HINT', hint_news.code, direction, text)
 
         time.sleep(ROUND_SEC)
 
-        with lock:                                # 마감과 시세 계산을 한 번에 → 경계가 정확해진다
-            game.market_open = False
-            rates, halted = game.market.next_prices()
+        with lock:                                     # 마감과 계산을 한 번에 → 경계가 정확해진다
+            result = game.close_round()
             tick = game.market.price_text()
             top3 = game.ranking_text(top=3)
             targets = everyone()
-        broadcast(targets, 'GAME', 'CLOSE', n)
-        broadcast(targets, 'MARKET', 'TICK', n, tick)
-        for code in sorted(halted):
-            broadcast(targets, 'MARKET', 'HALT', code, n + 1)
-        broadcast(targets, 'MARKET', 'RANK', n, top3)
+        announce_close(targets, n, result, tick, top3)
 
     with lock:
         game.state = 'ENDED'
         final = game.ranking_text()
         targets = everyone()
     broadcast(targets, 'GAME', 'END', final)      # 정산(SETTLE)은 다음 단계에서 추가
+
+
+def announce_close(targets, n, result, tick, top3):
+    # 장 마감 발표 순서: 마감 → 속보 → 시세 → 이유 → 상장폐지 → 거래 정지 → 중간 순위
+    broadcast(targets, 'GAME', 'CLOSE', n)
+    news = result['news']
+    if news:
+        broadcast(targets, 'NEWS', 'BREAK', news.code, newsmod.rate_text(news), news.text)
+    broadcast(targets, 'MARKET', 'TICK', n, tick)
+    for code, rate, text in result['reasons']:
+        broadcast(targets, 'NEWS', 'REASON', code, f'{rate * 100:+.1f}', text)
+    for code, why in result['delisted']:
+        broadcast(targets, 'MARKET', 'DELIST', code, why)
+    for code in result['halted']:
+        broadcast(targets, 'MARKET', 'HALT', code, n + 1)
+    broadcast(targets, 'MARKET', 'RANK', n, top3)
 
 
 # ═══ TRADE 매매·내 계좌 ══════════════════════════════
@@ -303,6 +319,17 @@ def market_rank(cs, me, args):
     ok(cs, 'MARKET', 'RANK', text)
 
 
+# ═══ NEWS 뉴스 ══════════════════════════════════════
+
+def news_event(cs, me, args):
+    # NEWS:EVENT:HANB:-12:공장 화재 — (관리자) 이번 라운드 뉴스를 직접 정한다. 장 마감 때 속보로 발표.
+    with lock:
+        success, result = game.set_event(args[0].upper(), args[1], args[2])
+    if not success:
+        return fail(cs, 'NEWS', 'EVENT', result)
+    ok(cs, 'NEWS', 'EVENT', result)
+
+
 # ═══ MSG 메시지 (1:1 · 여러 명 · 전체 · 공지) ═══════════
 
 def msg_to(cs, me, args):
@@ -342,6 +369,7 @@ HANDLERS = {
     ('GAME', 'START'): game_start,
     ('TRADE', 'BUY'): trade_buy, ('TRADE', 'SELL'): trade_sell, ('TRADE', 'ME'): trade_me,
     ('MARKET', 'PRICE'): market_price, ('MARKET', 'RANK'): market_rank,
+    ('NEWS', 'EVENT'): news_event,
     ('MSG', 'TO'): msg_to, ('MSG', 'ALL'): msg_all, ('MSG', 'NOTICE'): msg_notice,
 }
 assert HANDLERS.keys() == REQUESTS.keys(), '명세(REQUESTS)와 처리 함수(HANDLERS)가 다릅니다'
