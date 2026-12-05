@@ -10,7 +10,8 @@
 # ■ 규칙
 #   1) '\n'이 메시지의 끝이다. '\n'이 오기 전까지는 아직 안 끝난 메시지로 보고 기다린다.
 #   2) 첫 단어가 Success / Fail 이면 내 요청의 응답, 카테고리 이름이면 서버 푸시다.
-#   3) 필드 안 구분자: ','(목록) '='(이름=값) '*'(종목*수량)   예) HANB=70000,NURI=32000
+#   3) 필드 안 구분자: ','(목록) '='(이름=값) '*'(종목*수량) '/'(값이 여러 개)
+#      예) HANB=70000,NURI=32000    kim=1047600/+47600
 #   4) 자유 텍스트(귓속말·채팅·공지 본문)는 항상 마지막 필드 → 본문에 ':'가 있어도 된다.
 #   5) 순서: CONN:HELLO(버전 확인) → CONN:ID 또는 CONN:ADMIN(등록) → 나머지 요청
 #
@@ -43,6 +44,7 @@ REQUESTS = {
     ('TRADE', 'BUY'):    ('player', 2, False),   # TRADE:BUY:HANB:10
     ('TRADE', 'SELL'):   ('player', 2, False),   # TRADE:SELL:HANB:5
     ('TRADE', 'ME'):     ('player', 0, False),   # TRADE:ME
+    ('TRADE', 'FREEZE'): ('player', 1, False),   # TRADE:FREEZE:lee  (게임 중 1번, lee의 다음 라운드 주문 금지)
     # MARKET 시세·순위
     ('MARKET', 'PRICE'): ('user',   0, False),   # MARKET:PRICE
     ('MARKET', 'RANK'):  ('user',   0, False),   # MARKET:RANK
@@ -56,8 +58,9 @@ REQUESTS = {
 
 # ── 푸시 목록 (서버 → 클라이언트, 참고용) ─────────────
 #   CONN   JOIN:이름:인원  LEFT:이름:인원  HOST:이름  KICKED:사유
-#   GAME   START:라운드수:초:시작가  OPEN:회차:초  CLOSE:회차  END:최종순위
-#   TRADE  FILL:누가:BUY|SELL:종목:수량:체결가
+#   GAME   START:라운드수:초:시작가  OPEN:회차:초  CLOSE:회차
+#          SETTLE:매도금액:수수료:세금:최종자산:수익(본인에게만)  END:이름=최종자산/수익,...
+#   TRADE  FILL:누가:BUY|SELL:종목:수량:체결가  FROZEN:건사람:대상:회차
 #   MARKET TICK:회차:시세  RANK:회차:상위3  HALT:종목:정지회차  DELIST:종목:사유
 #   NEWS   BREAK:종목:변동률|DELIST:기사   HINT:종목:UP|DOWN|DELIST:소문(1명)   REASON:종목:변동률:이유
 #   MSG    TO:보낸이:받는이들:본문  ALL:보낸이:본문  NOTICE:본문

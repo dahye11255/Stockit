@@ -11,6 +11,7 @@ from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, send_line
 stop = Event()
 SHOW_RAW = '-v' in sys.argv
 last_prices = {}     # 등락률 표시용 직전 시세
+MY_ID = None         # 내 ID (방해 알림에서 '나'인지 구분)
 
 REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Bad_Format': '형식이 잘못됐습니다', 'Unknown_Command': '없는 명령입니다',
@@ -22,12 +23,16 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Not_Running': '게임이 시작되지 않았습니다', 'Market_Closed': '장이 마감됐습니다',
     'No_Such_Stock': '없는 종목입니다', 'Bad_Qty': '수량은 1 이상이어야 합니다', 'No_Cash': '현금이 부족합니다',
     'No_Stock': '보유 수량이 부족합니다', 'Halted': '거래 정지된 종목입니다', 'No_Such_User': '없는 사용자가 있습니다',
+    'Frozen': '방해 아이템에 걸려 이번 라운드는 주문할 수 없습니다', 'Item_Used': '방해 아이템은 한 번만 쓸 수 있습니다',
+    'Self_Target': '자기 자신에게는 쓸 수 없습니다', 'Already_Frozen': '이미 다음 라운드에 묶인 사람입니다',
+    'Last_Round': '마지막 라운드에는 쓸 수 없습니다',
     'Delisted': '상장폐지된 종목입니다', 'Bad_Rate': '변동률은 -50~50 사이 정수(0 제외) 또는 DELIST입니다',
 }
 
 HELP = """명령어
   [게임]  start                    게임 시작(방장)
   [매매]  buy HANB 10 / sell HANB 5  매수 · 매도      me   내 계좌
+          freeze lee               방해 아이템: lee의 다음 라운드 주문 금지 (게임 중 1번)
   [시세]  price / rank              시세 · 순위
   [메시지] to lee 내용 / to lee,park 내용   귓속말(1명 · 여러 명)
           그냥 입력                  방 채팅
@@ -93,6 +98,8 @@ def show_reply(line, f):
     if key in (('TRADE', 'BUY'), ('TRADE', 'SELL')):
         kind = '매수' if f[2] == 'BUY' else '매도'
         return f'[체결] {r[0]} {r[1]}주 {kind} @{won(r[2])}원 · 남은 현금 {won(r[3])}원'
+    if key == ('TRADE', 'FREEZE'):
+        return f'[방해] {r[0]} 님의 {r[1]}라운드 주문을 막았습니다 (아이템 소진)'
     if key == ('TRADE', 'ME'):
         return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원'
     # MARKET
@@ -133,9 +140,19 @@ def show_push(line, f):
         return f'--- {d[0]}라운드 장 열림 ({d[1]}초) ---'
     if key == ('GAME', 'CLOSE'):
         return f'--- {d[0]}라운드 장 마감 ---'
+    if key == ('GAME', 'SETTLE'):
+        return (f'===== 내 정산 =====\n보유 주식 매도 {won(d[0])}원 · 수수료 {won(d[1])}원 · 세금 {won(d[2])}원\n'
+                f'최종 자산 {won(d[3])}원 (수익 {int(d[4]):+,}원)')
     if key == ('GAME', 'END'):
-        return f'===== 게임 종료 =====\n[최종 순위] {ranking(d[0])}'
+        rows = [r.split('=') for r in d[0].split(',') if '=' in r]
+        board = '\n'.join(f'  {i}. {n} {won(v.split("/")[0])}원 (수익 {int(v.split("/")[1]):+,}원)'
+                          for i, (n, v) in enumerate(rows, 1))
+        return f'===== 게임 종료 · 최종 순위 =====\n{board}'
     # TRADE
+    if key == ('TRADE', 'FROZEN'):
+        if d[1] == MY_ID:
+            return f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다'
+        return f'[방해] {d[0]} 님이 {d[1]} 님을 묶었습니다 ({d[2]}라운드 주문 금지)'
     if key == ('TRADE', 'FILL'):
         kind = '매수' if d[1] == 'BUY' else '매도'
         return f'[알림] {d[0]} 님이 {d[2]} {d[3]}주 {kind} @{won(d[4])}원'
@@ -213,11 +230,13 @@ def to_protocol(msg):
         return ['MSG', 'TO', words[1], msg.split(None, 2)[2]]
     if cmd == 'notice' and len(words) >= 2:
         return ['MSG', 'NOTICE', msg.split(None, 1)[1]]
+    if cmd == 'freeze' and len(words) == 2:
+        return ['TRADE', 'FREEZE', words[1]]
     if cmd == 'kick' and len(words) == 2:
         return ['CONN', 'KICK', words[1]]
     if cmd == 'event' and len(words) >= 4:
         return ['NEWS', 'EVENT', words[1].upper(), words[2].upper(), msg.split(None, 3)[3]]
-    if cmd in ('buy', 'sell', 'to', 'kick', 'notice', 'event'):
+    if cmd in ('buy', 'sell', 'to', 'kick', 'notice', 'event', 'freeze'):
         print('형식이 맞지 않습니다. help 를 입력해 보세요.')
         return None
     return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅
@@ -235,6 +254,7 @@ if __name__ == '__main__':
         my_id = input('내 ID 입력: ').strip()
         while not my_id or any(ch in my_id for ch in ': ,') or my_id == 'admin':
             my_id = input('ID에는 공백 · ":" · ","를 쓸 수 없습니다. 다시 입력: ').strip()
+    MY_ID = my_id
 
     sock = socket(AF_INET, SOCK_STREAM)
     try:

@@ -211,6 +211,7 @@ def game_start(cs, me, args):
         else:
             reason = None
             game.state = 'RUNNING'
+            game.rounds = ROUNDS
     if reason:
         return fail(cs, 'GAME', 'START', reason)
     ok(cs, 'GAME', 'START')
@@ -244,11 +245,16 @@ def game_loop():
             targets = everyone()
         announce_close(targets, n, result, tick, top3)
 
-    with lock:
+    with lock:                                     # 종료 정산: 자동 매도 → 수수료 → 세금
         game.state = 'ENDED'
-        final = game.ranking_text()
+        rows = game.settle()
+        socks = dict(clients)
         targets = everyone()
-    broadcast(targets, 'GAME', 'END', final)      # 정산(SETTLE)은 다음 단계에서 추가
+    for name, sold, fee, tax, final, profit in rows:  # 각자 정산서는 본인에게만 (1:1)
+        if name in socks:
+            send(socks[name], 'GAME', 'SETTLE', sold, fee, tax, final, f'{profit:+d}')
+    final_text = ','.join(f'{n}={final}/{profit:+d}' for n, _, _, _, final, profit in rows)
+    broadcast(targets, 'GAME', 'END', final_text or '-')
 
 
 def announce_close(targets, n, result, tick, top3):
@@ -295,6 +301,18 @@ def trade_buy(cs, me, args):
 
 def trade_sell(cs, me, args):
     return trade_order(cs, me, args, 'SELL')
+
+
+def trade_freeze(cs, me, args):
+    # TRADE:FREEZE:lee — 방해 아이템. 대상의 다음 라운드 주문을 막는다. 본인 외 전원에게 알림.
+    target = args[0]
+    with lock:
+        success, result = game.freeze(me, target)
+        targets = everyone(exclude=cs)
+    if not success:
+        return fail(cs, 'TRADE', 'FREEZE', result)
+    ok(cs, 'TRADE', 'FREEZE', target, result)
+    broadcast(targets, 'TRADE', 'FROZEN', me, target, result)
 
 
 def trade_me(cs, me, args):
@@ -368,6 +386,7 @@ HANDLERS = {
     ('CONN', 'QUIT'): conn_quit, ('CONN', 'KICK'): conn_kick,
     ('GAME', 'START'): game_start,
     ('TRADE', 'BUY'): trade_buy, ('TRADE', 'SELL'): trade_sell, ('TRADE', 'ME'): trade_me,
+    ('TRADE', 'FREEZE'): trade_freeze,
     ('MARKET', 'PRICE'): market_price, ('MARKET', 'RANK'): market_rank,
     ('NEWS', 'EVENT'): news_event,
     ('MSG', 'TO'): msg_to, ('MSG', 'ALL'): msg_all, ('MSG', 'NOTICE'): msg_notice,

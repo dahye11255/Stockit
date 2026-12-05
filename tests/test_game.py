@@ -164,5 +164,48 @@ class TestNews(unittest.TestCase):
         self.assertEqual(g.set_event('HANB', '10', 'x'), (False, 'Not_Running'))
 
 
+class TestFreezeAndSettle(unittest.TestCase):
+    def test_freeze_blocks_next_round(self):
+        g = running_game()
+        self.assertEqual(g.freeze('kim', 'lee'), (True, 2))
+        self.assertTrue(g.buy('lee', 'HANB', 1)[0])                    # 이번 라운드는 아직 가능
+        g.close_round()
+        g.open_round(2)
+        self.assertEqual(g.buy('lee', 'HANB', 1), (False, 'Frozen'))   # 다음 라운드 금지
+        g.close_round()
+        g.open_round(4)
+        self.assertTrue(g.buy('lee', 'HANB', 1)[0])                    # 그다음 라운드는 풀림
+
+    def test_freeze_errors(self):
+        g = running_game()
+        self.assertEqual(g.freeze('kim', 'kim'), (False, 'Self_Target'))
+        self.assertEqual(g.freeze('kim', 'nobody'), (False, 'No_Such_User'))
+        g.freeze('kim', 'lee')
+        self.assertEqual(g.freeze('kim', 'lee'), (False, 'Item_Used'))       # 1번만
+        g.add_player('park')
+        self.assertEqual(g.freeze('park', 'lee'), (False, 'Already_Frozen'))
+        g.rounds = 1
+        self.assertEqual(g.freeze('lee', 'kim'), (False, 'Last_Round'))
+
+    def test_settle_fee_and_tax(self):
+        # kim: HANB 10주(70,000) → 80,000으로 올라 정산
+        g = running_game()
+        g.buy('kim', 'HANB', 10)
+        g.market.prices['HANB'] = 80_000
+        rows = g.settle()
+        # 매도 800,000 · 수수료 800 → 현금 1,099,200 · 수익 99,200의 10% = 9,920 세금
+        self.assertEqual(rows[0], ('kim', 800_000, 800, 9_920, 1_089_280, 89_280))
+        self.assertEqual(rows[1], ('lee', 0, 0, 0, 1_000_000, 0))
+        self.assertEqual(g.accounts['kim'].holdings, {})
+
+    def test_settle_loss_no_tax(self):
+        g = running_game()
+        g.buy('kim', 'HANB', 10)
+        g.market.prices['HANB'] = 60_000
+        name, sold, fee, tax, final, profit = g.settle()[1]
+        self.assertEqual((name, sold, fee, tax), ('kim', 600_000, 600, 0))
+        self.assertEqual(profit, -100_600)
+
+
 if __name__ == '__main__':
     unittest.main()

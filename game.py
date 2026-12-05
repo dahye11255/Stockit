@@ -24,6 +24,8 @@ NEWS_CHANCE = 0.30       # 그 외 라운드의 뉴스 확률
 REASON_RATE = 0.03       # 뉴스 없이 3% 이상 움직이면 이유(REASON)를 알린다
 DELIST_LINE = 0.50       # 시작가의 50% 미만이면 상장폐지
 EVENT_LIMIT = 50         # 관리자 EVENT 변동률 한도 ±50%
+FEE_RATE = 0.001         # 정산 매도 수수료 0.1%
+TAX_RATE = 0.10          # 수익에 대한 세금 10% (손해면 0)
 
 
 class Account:
@@ -97,6 +99,10 @@ class Game:
         self.rng = self.market.rng
         self.start_prices = dict(self.market.prices)
         self.news = None            # 이번 라운드에 터질 뉴스 (장 마감 때 발표·반영)
+        self.rounds = 12            # 전체 라운드 수 (서버가 시작할 때 정한다)
+        self.item_used = set()      # 방해 아이템(FREEZE)을 이미 쓴 사람
+        self.frozen = set()         # 이번 라운드 주문이 막힌 사람
+        self.frozen_next = set()    # 다음 라운드 주문이 막힐 사람
 
     def add_player(self, name):
         self.accounts[name] = Account(name)
@@ -107,6 +113,8 @@ class Game:
             return 'Not_Running'
         if not self.market_open:
             return 'Market_Closed'
+        if name in self.frozen:
+            return 'Frozen'
         if code not in STOCKS:
             return 'No_Such_Stock'
         if qty <= 0:
@@ -164,6 +172,7 @@ class Game:
         # n라운드 장을 연다. 이번 라운드 뉴스를 미리 정하고, 힌트를 받을 사람 이름을 돌려준다(없으면 None).
         self.round_no = n
         self.market_open = True
+        self.frozen, self.frozen_next = self.frozen_next, set()   # 지난 라운드에 건 방해가 이번 라운드에 적용
         must = n % NEWS_EVERY == 0
         self.news = None
         if must or self.rng.random() < NEWS_CHANCE:
@@ -225,3 +234,41 @@ class Game:
         self.market.prices[code] = 0
         for acc in self.accounts.values():
             acc.holdings.pop(code, None)
+
+    # ── 방해 아이템 ───────────────────────────────────────
+
+    def freeze(self, name, target):
+        # name이 target의 다음 라운드 주문을 막는다. 한 사람당 게임 중 1번.
+        # 성공: (True, 막히는 회차)  실패: (False, 이유 코드)
+        if self.state != 'RUNNING' or not self.market_open:
+            return False, 'Not_Running'
+        if name in self.item_used:
+            return False, 'Item_Used'
+        if target == name:
+            return False, 'Self_Target'
+        if target not in self.accounts:
+            return False, 'No_Such_User'
+        if self.round_no >= self.rounds:
+            return False, 'Last_Round'
+        if target in self.frozen_next:
+            return False, 'Already_Frozen'
+        self.item_used.add(name)
+        self.frozen_next.add(target)
+        return True, self.round_no + 1
+
+    # ── 종료 정산 ─────────────────────────────────────────
+
+    def settle(self):
+        # 보유 주식을 마지막 시세로 모두 팔고 수수료·세금을 뗀다.
+        # 돌려주는 값: [(이름, 매도금액, 수수료, 세금, 최종자산, 수익), ...] 최종자산 큰 순서
+        rows = []
+        for name, acc in self.accounts.items():
+            sold = sum(qty * self.market.prices[code] for code, qty in acc.holdings.items())
+            fee = int(sold * FEE_RATE)
+            acc.cash += sold - fee
+            acc.holdings.clear()
+            tax = int((acc.cash - INIT_CASH) * TAX_RATE) if acc.cash > INIT_CASH else 0
+            acc.cash -= tax
+            rows.append((name, sold, fee, tax, acc.cash, acc.cash - INIT_CASH))
+        rows.sort(key=lambda r: r[4], reverse=True)
+        return rows
