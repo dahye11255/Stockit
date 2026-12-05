@@ -33,6 +33,14 @@ check('이번 라운드는 아직 주문 가능', lee.expect('Success:TRADE:BUY'
 kim.send('TRADE:BUY:NURI:5')
 kim.expect('Success:TRADE:BUY')
 
+# 수량 MAX / ALL
+park.send('TRADE:BUY:BADA:MAX')
+check('MAX 매수 = 살 수 있는 만큼', park.expect('Success:TRADE:BUY') == 'Success:TRADE:BUY:BADA:125:8000:0')
+park.send('TRADE:SELL:BADA:ALL')
+check('ALL 매도 = 전부', park.expect('Success:TRADE:SELL').startswith('Success:TRADE:SELL:BADA:125:'))
+park.send('TRADE:SELL:BADA:ALL')
+check('팔 주식 없으면 No_Stock', park.expect('Fail:TRADE:SELL') == 'Fail:TRADE:SELL:No_Stock')
+
 # 2라운드: lee 주문 금지
 lee.expect('GAME:OPEN:2', wait=8)
 lee.send('TRADE:BUY:HANB:1')

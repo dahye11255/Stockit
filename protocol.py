@@ -41,8 +41,8 @@ REQUESTS = {
     # GAME 게임 진행
     ('GAME', 'START'):   ('player', 0, False),   # GAME:START  (방장만 성공)
     # TRADE 매매·내 계좌
-    ('TRADE', 'BUY'):    ('player', 2, False),   # TRADE:BUY:HANB:10
-    ('TRADE', 'SELL'):   ('player', 2, False),   # TRADE:SELL:HANB:5
+    ('TRADE', 'BUY'):    ('player', 2, False),   # TRADE:BUY:HANB:10   (수량 MAX → 살 수 있는 만큼)
+    ('TRADE', 'SELL'):   ('player', 2, False),   # TRADE:SELL:HANB:5   (수량 ALL → 전부)
     ('TRADE', 'ME'):     ('player', 0, False),   # TRADE:ME
     ('TRADE', 'FREEZE'): ('player', 1, False),   # TRADE:FREEZE:lee  (게임 중 1번, lee의 다음 라운드 주문 금지)
     # MARKET 시세·순위

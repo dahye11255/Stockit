@@ -277,13 +277,21 @@ def announce_close(targets, n, result, tick, top3):
 
 def trade_order(cs, me, args, act):
     # TRADE:BUY:HANB:10 / TRADE:SELL:HANB:5
-    stock = args[0].upper()
-    try:
-        qty = int(args[1])
-    except ValueError:
-        return fail(cs, 'TRADE', act, 'Bad_Format')
+    # 수량 자리에 MAX(살 수 있는 만큼 매수) · ALL(가진 만큼 전부 매도)도 쓸 수 있다.
+    stock, qty_text = args[0].upper(), args[1].upper()
+    special = 'MAX' if act == 'BUY' else 'ALL'
+    if qty_text != special:
+        try:
+            qty = int(qty_text)
+        except ValueError:
+            return fail(cs, 'TRADE', act, 'Bad_Format')
     with lock:
-        if act == 'BUY':
+        if qty_text == special:                        # 수량 계산과 주문을 같은 lock 안에서 → 그사이 값이 안 바뀐다
+            qty = game.max_qty(me, stock, act)
+        if qty_text == special and qty == 0:            # 살 돈·팔 주식이 없음 (다른 문제가 먼저면 그 이유)
+            success = False
+            result = game._check_order(me, stock, 1) or ('No_Cash' if act == 'BUY' else 'No_Stock')
+        elif act == 'BUY':
             success, result = game.buy(me, stock, qty)
         else:
             success, result = game.sell(me, stock, qty)

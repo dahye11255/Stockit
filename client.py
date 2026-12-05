@@ -1,17 +1,33 @@
-# client.py — StockBattle 클라이언트 (플레이어·관리자 공용, 테스트 버전)
-# 실행: python client.py [서버IP] [-v]      (-v: 받은 프로토콜 원문도 함께 표시)
+# client.py — StockBattle 클라이언트 (플레이어·관리자 공용)
+# 실행: python client.py [서버IP] [-v] [--no-color]
+#        -v         : 받은 프로토콜 원문도 함께 표시
+#        --no-color : 색 끄기 (색이 깨져 보이는 터미널용)
 #
 # 구조: 메인 스레드(입력 → 프로토콜 메시지로 변환 → 전송) + 수신 스레드(받은 줄 → 화면 표시)
+#
+# 사용 편의 기능
+#   ① 한글 명령어 (매수 HANB 10, 시세, 귓 lee 안녕 …)    ② 전량 매도·최대 매수 (sell HANB all / buy HANB max)
+#   ③ 보내기 전 입력 검사 (없는 종목·잘못된 수량은 바로 안내)  ④ 남은 시간 확인 (time)
+#   ⑤ 색 표시 (상승 빨강·하락 파랑·속보 노랑·실패 빨강)     ⑥ 역할별 도움말 (플레이어 / 관리자)
+#   ⑦ ID가 겹치면 접속을 끊지 않고 다른 ID로 다시 등록 (id 새이름)
 
+import os
 import sys
+import time
 from socket import *
 from threading import Thread, Event
 from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, send_line
 
 stop = Event()
 SHOW_RAW = '-v' in sys.argv
+COLOR = '--no-color' not in sys.argv
+if COLOR and os.name == 'nt':
+    os.system('')                    # Windows 명령 프롬프트에서 색(ANSI) 표시를 켠다
+
+MY_ID = None         # 내 ID ('admin'이면 관리자)
 last_prices = {}     # 등락률 표시용 직전 시세
-MY_ID = None         # 내 ID (방해 알림에서 '나'인지 구분)
+known_codes = set()  # 게임 시작 때 받은 종목 코드 (입력 검사용)
+round_info = {'no': 0, 'end': None}   # 현재 라운드와 마감 시각 (남은 시간 표시용)
 
 REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Bad_Format': '형식이 잘못됐습니다', 'Unknown_Command': '없는 명령입니다',
@@ -29,21 +45,54 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Delisted': '상장폐지된 종목입니다', 'Bad_Rate': '변동률은 -50~50 사이 정수(0 제외) 또는 DELIST입니다',
 }
 
-HELP = """명령어
-  [게임]  start                    게임 시작(방장)
-  [매매]  buy HANB 10 / sell HANB 5  매수 · 매도      me   내 계좌
-          freeze lee               방해 아이템: lee의 다음 라운드 주문 금지 (게임 중 1번)
-  [시세]  price / rank              시세 · 순위
-  [메시지] to lee 내용 / to lee,park 내용   귓속말(1명 · 여러 명)
-          그냥 입력                  방 채팅
-  [관리자] notice 내용 / kick lee     공지 · 강퇴
-          event HANB -12 공장 화재     이번 라운드 뉴스 지정 (변동률 % 또는 DELIST)
-  raw TRADE:BUY:HANB:10   프로토콜 원문 그대로 전송(테스트용)
-  help / q                도움말 · 종료"""
+HELP_PLAYER = """───────── 명령어 (한글로 써도 됩니다) ─────────
+  start   | 시작              게임 시작 (방장)
+  buy HANB 10   | 매수 HANB 10    매수   (수량 자리에 max → 살 수 있는 만큼)
+  sell HANB 5   | 매도 HANB 5     매도   (수량 자리에 all → 전부)
+  me      | 계좌              내 현금 · 보유 종목 · 평가 자산
+  price   | 시세    rank | 순위    time | 시간 (남은 시간)
+  freeze lee    | 방해 lee        lee의 다음 라운드 주문 막기 (게임 중 1번)
+  to lee 내용   | 귓 lee 내용     귓속말  (to lee,park 내용 → 여러 명)
+  그냥 입력                       방 채팅
+  help | 도움말    q | 종료
+  종목: HANB 한빛전자 · NURI 누리바이오 · STAR 별빛게임즈 · BADA 바다해운
+─────────────────────────────────────────────"""
+
+HELP_ADMIN = """───────── 관리자 명령어 (한글로 써도 됩니다) ─────────
+  notice 내용   | 공지 내용        플레이어 전원에게 공지
+  kick lee      | 강퇴 lee         강제 퇴장
+  event HANB -12 공장 화재 | 뉴스 HANB -12 공장 화재
+                                  이번 라운드 뉴스 지정 (변동률 % 또는 DELIST)
+  price | 시세    rank | 순위    time | 시간
+  to lee 내용 | 귓 lee 내용    그냥 입력 → 방 채팅
+  help | 도움말    q | 종료
+───────────────────────────────────────────────"""
+
+ALIASES = {          # 한글 명령어 → 영문 명령어
+    '시작': 'start', '매수': 'buy', '매도': 'sell', '계좌': 'me', '내계좌': 'me',
+    '시세': 'price', '순위': 'rank', '시간': 'time', '방해': 'freeze',
+    '귓': 'to', '귓속말': 'to', '공지': 'notice', '강퇴': 'kick', '뉴스': 'event',
+    '도움말': 'help', '종료': 'q',
+}
+
+
+# ── 화면 표시 도우미 ─────────────────────────────────
+
+COLORS = {'red': '31', 'blue': '34', 'yellow': '33', 'green': '32', 'magenta': '35', 'cyan': '36'}
+
+
+def paint(text, color):
+    return f'\033[{COLORS[color]}m{text}\033[0m' if COLOR else text
 
 
 def won(x):
     return f'{int(x):,}'
+
+
+def signed(x):
+    # +3,550 은 빨강, -15,000 은 파랑
+    v = int(x)
+    return paint(f'{v:+,}', 'red' if v > 0 else 'blue') if v else '0'
 
 
 def parse_prices(text):
@@ -61,11 +110,15 @@ def price_board(prices):
     for code, p in prices.items():
         prev = last_prices.get(code)
         if p == 0:
-            parts.append(f'{code} 상장폐지')
+            parts.append(f'{code} ' + paint('상장폐지', 'magenta'))
         elif prev:
             rate = (p - prev) / prev * 100
-            mark = '▲' if rate > 0 else ('▼' if rate < 0 else '')
-            parts.append(f'{code} {won(p)}({mark}{abs(rate):.1f}%)')
+            if rate > 0:
+                parts.append(f'{code} {won(p)}' + paint(f'(▲{rate:.1f}%)', 'red'))
+            elif rate < 0:
+                parts.append(f'{code} {won(p)}' + paint(f'(▼{-rate:.1f}%)', 'blue'))
+            else:
+                parts.append(f'{code} {won(p)}(0.0%)')
         else:
             parts.append(f'{code} {won(p)}')
     last_prices.update(prices)
@@ -77,18 +130,32 @@ def ranking(text):
     return '  '.join(f'{i}. {n} {won(v)}' for i, (n, v) in enumerate(rows, 1))
 
 
+def remaining():
+    if round_info['end'] is None:
+        return '지금은 장이 열려 있지 않습니다'
+    left = max(0, int(round_info['end'] - time.time() + 0.5))
+    return f'{round_info["no"]}라운드 · 장 마감까지 {left}초'
+
+
+# ── 받은 메시지 표시 ─────────────────────────────────
+
 def show_reply(line, f):
     # 응답: Success|Fail:카테고리:동작:...  → 카테고리별로 표시
+    global MY_ID
     status, key, r = f[0], (f[1], f[2]), f[3:]
     if status == 'Fail':
-        return f'[실패] {f[1]}:{f[2]} — {REASONS.get(r[0], r[0])}'
+        text = paint(f'[실패] {f[1]}:{f[2]} — {REASONS.get(r[0], r[0])}', 'red')
+        if key == ('CONN', 'ID'):
+            text += '\n       → 다른 ID로 다시 등록하세요:  id 새이름'
+        return text
     # CONN
     if key == ('CONN', 'HELLO'):
         return f'[접속] 프로토콜 {r[0]} 확인'
     if key == ('CONN', 'ID'):
-        return f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원'
+        MY_ID = r[0]
+        return paint(f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원', 'green') + '\n' + HELP_PLAYER
     if key == ('CONN', 'ADMIN'):
-        return '[관리자] 관리자 모드로 접속했습니다'
+        return paint('[관리자] 관리자 모드로 접속했습니다', 'green') + '\n' + HELP_ADMIN
     if key == ('CONN', 'KICK'):
         return f'[강퇴] {r[0]} 님을 내보냈습니다'
     # GAME
@@ -96,12 +163,13 @@ def show_reply(line, f):
         return '[시작] 게임을 시작합니다'
     # TRADE
     if key in (('TRADE', 'BUY'), ('TRADE', 'SELL')):
-        kind = '매수' if f[2] == 'BUY' else '매도'
+        kind = paint('매수', 'red') if f[2] == 'BUY' else paint('매도', 'blue')
         return f'[체결] {r[0]} {r[1]}주 {kind} @{won(r[2])}원 · 남은 현금 {won(r[3])}원'
     if key == ('TRADE', 'FREEZE'):
         return f'[방해] {r[0]} 님의 {r[1]}라운드 주문을 막았습니다 (아이템 소진)'
     if key == ('TRADE', 'ME'):
-        return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원'
+        profit = int(r[2]) - 1_000_000
+        return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원 ({signed(profit)}원)'
     # MARKET
     if key == ('MARKET', 'PRICE'):
         return f'[시세 #{r[0]}] ' + ' | '.join(f'{k} {won(v) if v else "상장폐지"}' for k, v in parse_prices(r[1]).items())
@@ -129,29 +197,38 @@ def show_push(line, f):
     if key == ('CONN', 'LEFT'):
         return f'[퇴장] {d[0]} 님 (현재 {d[1]}명)'
     if key == ('CONN', 'HOST'):
-        return f'[방장] {d[0]} 님이 방장입니다'
+        tip = ' — 모두 모이면 start 로 시작하세요' if d[0] == MY_ID else ''
+        return f'[방장] {d[0]} 님이 방장입니다{tip}'
     if key == ('CONN', 'KICKED'):
-        return f'[강퇴] {line.split(SEP, 2)[2]}'
+        return paint(f'[강퇴] {line.split(SEP, 2)[2]}', 'red')
     # GAME
     if key == ('GAME', 'START'):
         last_prices.clear()
-        return f'===== 게임 시작: {d[0]}라운드 x {d[1]}초 =====\n[시작가] ' + price_board(parse_prices(d[2]))
+        prices = parse_prices(d[2])
+        known_codes.clear()
+        known_codes.update(prices)
+        return paint(f'===== 게임 시작: {d[0]}라운드 x {d[1]}초 =====', 'cyan') + '\n[시작가] ' + price_board(prices)
     if key == ('GAME', 'OPEN'):
-        return f'--- {d[0]}라운드 장 열림 ({d[1]}초) ---'
+        round_info['no'], round_info['end'] = int(d[0]), time.time() + int(d[1])
+        return paint(f'--- {d[0]}라운드 장 열림 ({d[1]}초) ---', 'cyan')
     if key == ('GAME', 'CLOSE'):
-        return f'--- {d[0]}라운드 장 마감 ---'
+        round_info['end'] = None
+        return paint(f'--- {d[0]}라운드 장 마감 ---', 'cyan')
     if key == ('GAME', 'SETTLE'):
-        return (f'===== 내 정산 =====\n보유 주식 매도 {won(d[0])}원 · 수수료 {won(d[1])}원 · 세금 {won(d[2])}원\n'
-                f'최종 자산 {won(d[3])}원 (수익 {int(d[4]):+,}원)')
+        return (paint('===== 내 정산 =====', 'cyan') +
+                f'\n보유 주식 매도 {won(d[0])}원 · 수수료 {won(d[1])}원 · 세금 {won(d[2])}원'
+                f'\n최종 자산 {won(d[3])}원 (수익 {signed(d[4])}원)')
     if key == ('GAME', 'END'):
+        round_info['end'] = None
         rows = [r.split('=') for r in d[0].split(',') if '=' in r]
-        board = '\n'.join(f'  {i}. {n} {won(v.split("/")[0])}원 (수익 {int(v.split("/")[1]):+,}원)'
+        board = '\n'.join(f'  {i}. {n} {won(v.split("/")[0])}원 (수익 {signed(v.split("/")[1])}원)'
+                          + (paint('  ← 나', 'yellow') if n == MY_ID else '')
                           for i, (n, v) in enumerate(rows, 1))
-        return f'===== 게임 종료 · 최종 순위 =====\n{board}'
+        return paint('===== 게임 종료 · 최종 순위 =====', 'cyan') + f'\n{board}'
     # TRADE
     if key == ('TRADE', 'FROZEN'):
         if d[1] == MY_ID:
-            return f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다'
+            return paint(f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다', 'magenta')
         return f'[방해] {d[0]} 님이 {d[1]} 님을 묶었습니다 ({d[2]}라운드 주문 금지)'
     if key == ('TRADE', 'FILL'):
         kind = '매수' if d[1] == 'BUY' else '매도'
@@ -162,24 +239,24 @@ def show_push(line, f):
     if key == ('MARKET', 'RANK'):
         return f'[중간 순위] {ranking(d[1])}'
     if key == ('MARKET', 'DELIST'):
-        return f'[상장폐지] {d[0]} — {line.split(SEP, 3)[3]} · 보유 주식은 모두 사라집니다'
+        return paint(f'[상장폐지] {d[0]} — {line.split(SEP, 3)[3]} · 보유 주식은 모두 사라집니다', 'magenta')
     if key == ('MARKET', 'HALT'):
-        return f'[거래 정지] {d[0]} — {d[1]}라운드에는 거래할 수 없습니다'
+        return paint(f'[거래 정지] {d[0]} — {d[1]}라운드에는 거래할 수 없습니다', 'magenta')
     # NEWS
     if key == ('NEWS', 'BREAK'):
         rate = '상장폐지' if d[1] == 'DELIST' else f'{d[1]}%'
-        return f'[속보] {line.split(SEP, 4)[4]} → {d[0]} {rate}'
+        return paint(f'[속보] {line.split(SEP, 4)[4]} → {d[0]} {rate}', 'yellow')
     if key == ('NEWS', 'HINT'):
-        return f'[힌트] {line.split(SEP, 4)[4]} (나에게만 온 정보)'
+        return paint(f'[힌트] {line.split(SEP, 4)[4]} (나에게만 온 정보)', 'yellow')
     if key == ('NEWS', 'REASON'):
         return f'[이유] {d[0]} {d[1]}% — {line.split(SEP, 4)[4]}'
     # MSG
     if key == ('MSG', 'TO'):
-        return f'[귓속말] {d[0]} → {d[1]}: {line.split(SEP, 4)[4]}'
+        return paint(f'[귓속말] {d[0]} → {d[1]}: {line.split(SEP, 4)[4]}', 'magenta')
     if key == ('MSG', 'ALL'):
         return f'[채팅] {d[0]}: {line.split(SEP, 3)[3]}'
     if key == ('MSG', 'NOTICE'):
-        return f'[공지] {line.split(SEP, 2)[2]}'
+        return paint(f'[공지] {line.split(SEP, 2)[2]}', 'green')
     return None
 
 
@@ -216,60 +293,86 @@ def receiver(sock):
     stop.set()
 
 
+# ── 입력 → 프로토콜 ─────────────────────────────────
+
+def warn(msg):
+    print(paint(f'[안내] {msg}', 'yellow'))
+    return None
+
+
+def check_order(words):
+    # 주문을 보내기 전에 검사 → [종목, 수량] 또는 None
+    if len(words) != 3:
+        return warn(f'형식: {words[0]} HANB 10   (도움말: help)')
+    code, qty = words[1].upper(), words[2].upper()
+    if known_codes and code not in known_codes:
+        return warn(f'없는 종목입니다. 종목: {", ".join(sorted(known_codes))}')
+    if last_prices.get(code) == 0:
+        return warn(f'{code}는 상장폐지된 종목입니다')
+    special = 'MAX' if words[0] == 'buy' else 'ALL'
+    if qty != special and not (qty.isdigit() and int(qty) > 0):
+        return warn(f'수량은 1 이상의 숫자 또는 {special.lower()} 입니다')
+    return [code, qty]
+
+
 def to_protocol(msg):
     # 사용자 입력 → 프로토콜 필드 목록 [카테고리, 동작, 인자...]. 보낼 게 없으면 None.
     words = msg.split()
-    cmd = words[0].lower()
+    cmd = ALIASES.get(words[0], words[0].lower())
+    words[0] = cmd
     simple = {'start': ['GAME', 'START'], 'me': ['TRADE', 'ME'],
               'price': ['MARKET', 'PRICE'], 'rank': ['MARKET', 'RANK']}
     if cmd in simple and len(words) == 1:
         return simple[cmd]
-    if cmd in ('buy', 'sell') and len(words) == 3:
-        return ['TRADE', cmd.upper(), words[1].upper(), words[2]]
-    if cmd == 'to' and len(words) >= 3:
-        return ['MSG', 'TO', words[1], msg.split(None, 2)[2]]
-    if cmd == 'notice' and len(words) >= 2:
-        return ['MSG', 'NOTICE', msg.split(None, 1)[1]]
-    if cmd == 'freeze' and len(words) == 2:
-        return ['TRADE', 'FREEZE', words[1]]
-    if cmd == 'kick' and len(words) == 2:
-        return ['CONN', 'KICK', words[1]]
-    if cmd == 'event' and len(words) >= 4:
+    if cmd in ('buy', 'sell'):
+        order = check_order(words)
+        return ['TRADE', cmd.upper()] + order if order else None
+    if cmd == 'time' and len(words) == 1:
+        return warn(remaining())
+    if cmd == 'id':
+        return ['CONN', 'ID', words[1]] if len(words) == 2 else warn('형식: id 새이름')
+    if cmd == 'freeze':
+        return ['TRADE', 'FREEZE', words[1]] if len(words) == 2 else warn('형식: freeze lee')
+    if cmd == 'to':
+        return ['MSG', 'TO', words[1], msg.split(None, 2)[2]] if len(words) >= 3 else warn('형식: to lee 내용')
+    if cmd == 'notice':
+        return ['MSG', 'NOTICE', msg.split(None, 1)[1]] if len(words) >= 2 else warn('형식: notice 내용')
+    if cmd == 'kick':
+        return ['CONN', 'KICK', words[1]] if len(words) == 2 else warn('형식: kick lee')
+    if cmd == 'event':
+        if len(words) < 4:
+            return warn('형식: event HANB -12 공장 화재   (변동률 % 또는 DELIST)')
         return ['NEWS', 'EVENT', words[1].upper(), words[2].upper(), msg.split(None, 3)[3]]
-    if cmd in ('buy', 'sell', 'to', 'kick', 'notice', 'event', 'freeze'):
-        print('형식이 맞지 않습니다. help 를 입력해 보세요.')
-        return None
     return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅
 
 
 if __name__ == '__main__':
-    args = [a for a in sys.argv[1:] if a != '-v']
+    args = [a for a in sys.argv[1:] if not a.startswith('-')]
     server_host = args[0] if args else HOST
 
+    print(paint('===== StockBattle =====', 'cyan'))
     mode = input('1) 플레이어  2) 관리자 : ').strip()
     if mode == '2':
-        my_id = 'admin'
         secret = input('관리자 비밀번호: ').strip()
     else:
         my_id = input('내 ID 입력: ').strip()
         while not my_id or any(ch in my_id for ch in ': ,') or my_id == 'admin':
             my_id = input('ID에는 공백 · ":" · ","를 쓸 수 없습니다. 다시 입력: ').strip()
-    MY_ID = my_id
 
     sock = socket(AF_INET, SOCK_STREAM)
     try:
         sock.connect((server_host, PORT))
     except OSError:
-        print('서버에 연결할 수 없습니다.')
+        print(f'서버({server_host}:{PORT})에 연결할 수 없습니다. 서버를 먼저 켰는지 확인하세요.')
         sys.exit()
 
     send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
+        MY_ID = 'admin'
         send_line(sock, 'CONN', 'ADMIN', secret)           # 2) 관리자 등록
     else:
         send_line(sock, 'CONN', 'ID', my_id)               # 2) 플레이어 등록
     Thread(target=receiver, args=(sock,), daemon=True).start()
-    print(HELP)
 
     while not stop.is_set():
         try:
@@ -280,13 +383,14 @@ if __name__ == '__main__':
             break
         if not msg:
             continue
-        if msg in ('q', 'Q'):
+        word = ALIASES.get(msg, msg.lower())                # 한 단어로만 친 경우의 명령
+        if word == 'q':
             send_line(sock, 'CONN', 'QUIT')
             break
-        if msg == 'help':
-            print(HELP)
+        if word == 'help':
+            print(HELP_ADMIN if MY_ID == 'admin' else HELP_PLAYER)
             continue
-        if msg.startswith('raw '):
+        if msg.startswith('raw '):                          # 테스트용: 프로토콜 원문 그대로
             sock.sendall((msg[4:] + '\n').encode())
             continue
         fields = to_protocol(msg)

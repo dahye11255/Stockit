@@ -45,6 +45,13 @@ class TestOrders(unittest.TestCase):
         g = running_game()
         self.assertEqual(g.sell('kim', 'STAR', 1), (False, 'No_Stock'))
 
+    def test_max_qty(self):
+        g = running_game()
+        self.assertEqual(g.max_qty('kim', 'BADA', 'BUY'), 125)          # 1,000,000 // 8,000
+        g.buy('kim', 'STAR', 7)
+        self.assertEqual(g.max_qty('kim', 'STAR', 'SELL'), 7)
+        self.assertEqual(g.max_qty('kim', 'HANB', 'SELL'), 0)
+
     def test_order_errors(self):
         g = running_game()
         self.assertEqual(g.buy('kim', 'ABCD', 1), (False, 'No_Such_Stock'))

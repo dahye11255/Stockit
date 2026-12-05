@@ -155,6 +155,14 @@ class Game:
         self.market.record(code, -qty)
         return True, (price, acc.cash)
 
+    def max_qty(self, name, code, act):
+        # MAX 매수 = 현금으로 살 수 있는 최대 수량,  ALL 매도 = 보유 수량 전부  (없으면 0 → Bad_Qty)
+        acc = self.accounts[name]
+        if act == 'SELL':
+            return acc.holdings.get(code, 0)
+        price = self.market.prices.get(code, 0)
+        return acc.cash // price if price else 0
+
     def ranking(self):
         # 평가 자산 기준 순위: [(이름, 평가 자산), ...] 큰 순서
         prices = self.market.prices
