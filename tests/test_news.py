@@ -43,17 +43,44 @@ check('보유 주식 소멸 (STAR 없음)', 'STAR' not in me, me)
 kim.send('TRADE:BUY:STAR:1')
 check('폐지 종목 주문 거절', kim.expect('Fail:TRADE:BUY') == 'Fail:TRADE:BUY:Delisted')
 
-# 3라운드: 뉴스 확정 + 플레이어 한 명에게만 힌트
-lee.expect('GAME:OPEN:3', wait=5)
-kim.expect('GAME:OPEN:3', wait=5)
-got_kim = [l for l in kim.lines(0.5) if l.startswith('NEWS:HINT')]
-got_lee = [l for l in lee.lines(0.5) if l.startswith('NEWS:HINT')]
-check('힌트는 정확히 한 명만', len(got_kim) + len(got_lee) == 1, (got_kim, got_lee))
-check('관리자는 힌트 안 받음', not any(l.startswith('NEWS:HINT') for l in admin.lines(0.1)))
-hinted = (got_kim + got_lee)[0].split(':')[2]
-brk = lee.expect('NEWS:BREAK', wait=5)
-check('3라운드 속보 = 힌트 종목', brk.split(':')[2] == hinted, (hinted, brk))
-check('게임 종료', lee.expect('GAME:END', wait=5).startswith('GAME:END:'))
+# 2~3라운드: 라운드별 규칙 확인 (게임 끝까지 받은 줄을 모아 라운드별로 나눈다)
+def collect(c):
+    out = []
+    while not any(l.startswith('GAME:END') for l in out):
+        got = c.lines(0.5)
+        if not got and len(out) > 200:
+            break
+        out += got
+    return out
+
+
+def by_round(lines):
+    rounds, cur = {}, None
+    for l in lines:
+        if l.startswith('GAME:OPEN:'):
+            cur = int(l.split(':')[2])
+        if cur:
+            rounds.setdefault(cur, []).append(l)
+    return rounds
+
+
+kim_r, lee_r = by_round(collect(kim)), by_round(collect(lee))
+ok_hint, ok_lines = True, True
+for r in (2, 3):
+    k, l = kim_r.get(r, []), lee_r.get(r, [])
+    if r == 3:                                            # kim의 2라운드 줄은 위 expect에서 이미 읽어서 3라운드만 본다
+        hints = [x for x in k + l if x.startswith('NEWS:HINT')]
+        breaks = [x for x in l if x.startswith('NEWS:BREAK')]
+        if breaks:                                        # 긴급 뉴스가 있으면 정확히 한 명만 같은 종목 힌트
+            ok_hint &= len(hints) == 1 and hints[0].split(':')[2] == breaks[0].split(':')[2]
+        else:
+            ok_hint &= len(hints) == 0
+    ok_lines &= sum(x.startswith('NEWS:REASON') for x in l) <= 1 and sum(x.startswith('NEWS:BRIEF') for x in l) <= 1
+check('긴급 뉴스마다 한 명에게만 같은 종목 힌트', ok_hint, (kim_r, lee_r))
+check('등락 뉴스·시황은 라운드당 최대 1줄씩', ok_lines)
+brief = [x for x in sum(lee_r.values(), []) if x.startswith('NEWS:BRIEF')]
+check('시황 형식 종목=변동률/키워드', all('=' in i and '/' in i for b in brief for i in b.split(':', 2)[2].split(',')), brief)
+check('게임 종료', any(x.startswith('GAME:END') for x in lee_r.get(3, [])))
 
 for c in (kim, lee, admin):
     c.send('CONN:QUIT')

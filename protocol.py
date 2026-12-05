@@ -62,7 +62,8 @@ REQUESTS = {
 #          SETTLE:매도금액:수수료:세금:최종자산:수익(본인에게만)  END:이름=최종자산/수익,...
 #   TRADE  FILL:누가:BUY|SELL:종목:수량:체결가  FROZEN:건사람:대상:회차
 #   MARKET TICK:회차:시세  RANK:회차:상위3  HALT:종목:정지회차  DELIST:종목:사유
-#   NEWS   BREAK:종목:변동률|DELIST:기사   HINT:종목:UP|DOWN|DELIST:소문(1명)   REASON:종목:변동률:이유
+#   NEWS   BREAK:종목:변동률|DELIST:기사   HINT:종목:UP|DOWN|DELIST:소문(1명)
+#          REASON:종목:변동률:기사(가장 크게 움직인 1종목)   BRIEF:종목=변동률/키워드,...(그다음 종목들)
 #   MSG    TO:보낸이:받는이들:본문  ALL:보낸이:본문  NOTICE:본문
 
 

@@ -109,17 +109,49 @@ class TestMarket(unittest.TestCase):
 
 
 class TestNews(unittest.TestCase):
-    def test_round3_always_news_and_hint(self):
-        # 3라운드는 뉴스가 반드시 있고, 힌트 받을 사람이 정해진다
-        g = running_game()
-        hint_to = g.open_round(3)
-        self.assertIsNotNone(g.news)
-        self.assertIn(hint_to, ('kim', 'lee'))
+    def test_news_every_block_of_3(self):
+        # 무작위 시드 200개 × 9라운드: 1~3, 4~6, 7~9 묶음마다 긴급 뉴스가 최소 1번
+        for seed in range(200):
+            g = Game(rng=random.Random(seed))
+            g.add_player('kim')
+            g.add_player('lee')
+            g.state, g.rounds = 'RUNNING', 9
+            news_rounds = []
+            for n in range(1, 10):
+                g.open_round(n)
+                if g.news:
+                    news_rounds.append(n)
+                g.close_round()
+            for block in ((1, 2, 3), (4, 5, 6), (7, 8, 9)):
+                self.assertTrue(any(n in block for n in news_rounds), (seed, news_rounds))
 
-    def test_no_hint_on_normal_round(self):
+    def test_short_game_last_round_forced(self):
+        # 2라운드짜리 게임도 마지막 라운드까지 없으면 강제
+        for seed in range(50):
+            g = Game(rng=random.Random(seed))
+            g.add_player('kim')
+            g.state, g.rounds = 'RUNNING', 2
+            got = []
+            for n in (1, 2):
+                g.open_round(n)
+                got.append(g.news is not None)
+                g.close_round()
+            self.assertTrue(any(got), seed)
+
+    def test_hint_whenever_news(self):
         g = running_game()
-        for n in (1, 2, 4, 5):
-            self.assertIsNone(g.open_round(n))
+        for n in range(1, 10):
+            hint_to = g.open_round(n)
+            self.assertEqual(hint_to is not None, g.news is not None)   # 긴급 뉴스가 있으면 힌트도 있다
+            g.close_round()
+
+    def test_admin_event_counts_for_block(self):
+        # 관리자 뉴스도 묶음의 1번으로 친다 → 3라운드에 강제하지 않는다
+        g = running_game()
+        g.rounds = 9
+        g.open_round(1)
+        g.set_event('HANB', '10', '수주')
+        self.assertTrue(g.block_has_news)
 
     def test_news_applied_at_close(self):
         g = running_game()
@@ -148,14 +180,45 @@ class TestNews(unittest.TestCase):
         result = g.close_round()
         self.assertIn(('BADA', '주가가 시작가의 50% 미만으로 하락'), result['delisted'])
 
-    def test_reason_for_big_move_without_news(self):
+    def test_move_news_top_and_brief(self):
+        # 1% 이상 움직인 종목: 가장 큰 1개는 기사(top), 그다음은 시황(brief)
         g = running_game()
-        g.buy('kim', 'BADA', 100)                                       # 순매수 → +3% 이상
+        g.news = None
+        g.market.rng = random.Random(1)
+        g.buy('kim', 'BADA', 100)                                       # BADA 순매수 → +3% 이상
         result = g.close_round()
-        codes = [c for c, _, _ in result['reasons']]
-        self.assertIn('BADA', codes)
-        text = [t for c, _, t in result['reasons'] if c == 'BADA'][0]
-        self.assertIn('순매수 100주', text)
+        code, rate, text = result['top']
+        self.assertEqual(code, 'BADA')
+        self.assertIn('플레이어 순매수 100주', text)
+        for c, r, kw in result['brief']:
+            self.assertNotEqual(c, 'BADA')
+            self.assertGreaterEqual(abs(r), 0.01)
+            self.assertLessEqual(abs(r), abs(rate))
+            self.assertFalse(any(ch in kw for ch in ':,=/'))           # 프로토콜 구분자 없음
+
+    def test_small_move_not_reported(self):
+        g = running_game()
+        for code in g.market.prices:
+            g.market.net_volume[code] = 0
+        g.market.rng = random.Random(0)
+        g.market.next_prices = lambda news=None: ({c: 0.005 for c in g.market.prices}, set())
+        result = g.close_round()
+        self.assertIsNone(result['top'])
+        self.assertEqual(result['brief'], [])
+
+    def test_words_never_repeat_before_deck_empty(self):
+        from news import NewsWriter, WORDS
+        w = NewsWriter(random.Random(3))
+        words = WORDS['HANB']['good_small']
+        picked = [w.small_reason('HANB', 0.02, 0) for _ in words]
+        self.assertEqual(sorted(picked), sorted(words))
+
+    def test_no_separator_in_words(self):
+        from news import WORDS, REACTIONS
+        for stock in WORDS.values():
+            for words in stock.values():
+                for word in words:
+                    self.assertFalse(any(ch in word for ch in ':,=/'), word)
 
     def test_admin_event(self):
         g = running_game()

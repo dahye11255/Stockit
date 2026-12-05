@@ -95,6 +95,12 @@ def signed(x):
     return paint(f'{v:+,}', 'red' if v > 0 else 'blue') if v else '0'
 
 
+def arrow(rate_text):
+    # '+1.8' → ▲1.8% (빨강),  '-1.2' → ▼1.2% (파랑)
+    v = float(rate_text)
+    return paint(f'▲{v:.1f}%', 'red') if v > 0 else paint(f'▼{-v:.1f}%', 'blue')
+
+
 def parse_prices(text):
     # 'HANB=70500,NURI=31800' → {'HANB': 70500, ...}
     out = {}
@@ -112,7 +118,7 @@ def price_board(prices):
         if p == 0:
             parts.append(f'{code} ' + paint('상장폐지', 'magenta'))
         elif prev:
-            rate = (p - prev) / prev * 100
+            rate = round((p - prev) / prev * 100, 1)       # 반올림 후 0.0이면 화살표 없이
             if rate > 0:
                 parts.append(f'{code} {won(p)}' + paint(f'(▲{rate:.1f}%)', 'red'))
             elif rate < 0:
@@ -250,7 +256,14 @@ def show_push(line, f):
     if key == ('NEWS', 'HINT'):
         return paint(f'[힌트] {line.split(SEP, 4)[4]} (나에게만 온 정보)', 'yellow')
     if key == ('NEWS', 'REASON'):
-        return f'[이유] {d[0]} {d[1]}% — {line.split(SEP, 4)[4]}'
+        return f'[뉴스] {line.split(SEP, 4)[4]} ({d[0]} {arrow(d[1])})'
+    if key == ('NEWS', 'BRIEF'):
+        items = []
+        for item in d[0].split(','):
+            code, rest = item.split('=', 1)
+            rate, keyword = rest.split('/', 1)
+            items.append(f'{code} {arrow(rate)} {keyword}')
+        return '[시황] ' + ' · '.join(items)
     # MSG
     if key == ('MSG', 'TO'):
         return paint(f'[귓속말] {d[0]} → {d[1]}: {line.split(SEP, 4)[4]}', 'magenta')

@@ -278,14 +278,18 @@ def game_loop():
 
 
 def announce_close(targets, n, result, tick, top3):
-    # 장 마감 발표 순서: 마감 → 속보 → 시세 → 이유 → 상장폐지 → 거래 정지 → 중간 순위
+    # 장 마감 발표 순서: 마감 → 속보 → 시세 → 등락 뉴스 → 시황 → 상장폐지 → 거래 정지 → 중간 순위
     broadcast(targets, 'GAME', 'CLOSE', n)
     news = result['news']
     if news:
         broadcast(targets, 'NEWS', 'BREAK', news.code, newsmod.rate_text(news), news.text)
     broadcast(targets, 'MARKET', 'TICK', n, tick)
-    for code, rate, text in result['reasons']:
+    if result['top']:                               # 가장 크게 움직인 종목 → 기사 한 줄
+        code, rate, text = result['top']
         broadcast(targets, 'NEWS', 'REASON', code, f'{rate * 100:+.1f}', text)
+    if result['brief']:                             # 그다음 종목들 → 시황 한 줄
+        brief = ','.join(f'{c}={r * 100:+.1f}/{kw}' for c, r, kw in result['brief'])
+        broadcast(targets, 'NEWS', 'BRIEF', brief)
     for code, why in result['delisted']:
         broadcast(targets, 'MARKET', 'DELIST', code, why)
     for code in result['halted'] if n < ROUNDS else []:   # 마지막 라운드 뒤에는 정지할 라운드가 없다

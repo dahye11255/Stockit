@@ -19,9 +19,10 @@ RANDOM_RANGE = 0.02      # 기본 무작위 변동 ±2%
 VOLUME_EFFECT = 0.0005   # 순매수 1주당 +0.05%
 LIMIT = 0.05             # 뉴스 없는 종목의 한 라운드 변동 한도 ±5%
 HALT_RATE = -0.10        # 한 라운드에 이만큼 이상 떨어지면 다음 라운드 거래 정지
-NEWS_EVERY = 3           # 3·6·9… 라운드는 뉴스 확정 + 한 명에게 힌트
-NEWS_CHANCE = 0.30       # 그 외 라운드의 뉴스 확률
-REASON_RATE = 0.03       # 뉴스 없이 3% 이상 움직이면 이유(REASON)를 알린다
+NEWS_BLOCK = 3           # 긴급 뉴스는 3라운드 묶음(1~3, 4~6, …)마다 최소 1번
+NEWS_CHANCE = 0.30       # 매 라운드 긴급 뉴스 확률 (묶음 마지막 라운드까지 없으면 강제)
+MOVE_NEWS_RATE = 0.01    # 1% 이상 움직인 종목만 등락 뉴스·시황 대상
+BRIEF_MAX = 3            # 시황 한 줄에 넣을 최대 종목 수
 DELIST_LINE = 0.50       # 시작가의 50% 미만이면 상장폐지
 EVENT_LIMIT = 50         # 관리자 EVENT 변동률 한도 ±50%
 FEE_RATE = 0.001         # 정산 매도 수수료 0.1%
@@ -98,7 +99,9 @@ class Game:
         self.market_open = False
         self.rng = self.market.rng
         self.start_prices = dict(self.market.prices)
-        self.news = None            # 이번 라운드에 터질 뉴스 (장 마감 때 발표·반영)
+        self.news = None            # 이번 라운드에 터질 긴급 뉴스 (장 마감 때 발표·반영)
+        self.block_has_news = False # 지금 3라운드 묶음에 긴급 뉴스가 나왔는지
+        self.writer = newsmod.NewsWriter(self.rng)
         self.rounds = 12            # 전체 라운드 수 (서버가 시작할 때 정한다)
         self.item_used = set()      # 방해 아이템(FREEZE)을 이미 쓴 사람
         self.frozen = set()         # 이번 라운드 주문이 막힌 사람
@@ -177,17 +180,21 @@ class Game:
     # ── 라운드 진행 (뉴스 · 상장폐지 · 이유) ─────────────────
 
     def open_round(self, n):
-        # n라운드 장을 연다. 이번 라운드 뉴스를 미리 정하고, 힌트를 받을 사람 이름을 돌려준다(없으면 None).
+        # n라운드 장을 연다. 이번 라운드 긴급 뉴스를 미리 정하고, 힌트 받을 사람 이름을 돌려준다(없으면 None).
+        # 보장 규칙: 매 라운드 30% → 묶음 마지막 라운드까지 없었으면 그 라운드에 강제로 터뜨린다.
         self.round_no = n
         self.market_open = True
         self.frozen, self.frozen_next = self.frozen_next, set()   # 지난 라운드에 건 방해가 이번 라운드에 적용
-        must = n % NEWS_EVERY == 0
+        if (n - 1) % NEWS_BLOCK == 0:                             # 새 묶음 시작
+            self.block_has_news = False
+        last_of_block = n % NEWS_BLOCK == 0 or n == self.rounds
         self.news = None
-        if must or self.rng.random() < NEWS_CHANCE:
-            self.news = newsmod.random_news(self.rng, self.market.listed())
-        if must and self.news and self.accounts:
-            return self.rng.choice(sorted(self.accounts))
-        return None
+        if self.rng.random() < NEWS_CHANCE or (last_of_block and not self.block_has_news):
+            self.news = self.writer.big_news(self.market.listed())
+        if self.news is None:
+            return None
+        self.block_has_news = True
+        return self.rng.choice(sorted(self.accounts)) if self.accounts else None
 
     def set_event(self, code, rate_text, text):
         # (관리자) 이번 라운드 뉴스를 직접 정한다.  rate_text: '-12', '+10', 'DELIST'
@@ -209,6 +216,7 @@ class Game:
                 return False, 'Bad_Rate'
             kind, rate = ('GOOD' if pct > 0 else 'BAD'), pct / 100
         self.news = newsmod.News(code, kind, rate, newsmod.headline(code, text))
+        self.block_has_news = True
         return True, self.round_no
 
     def close_round(self):
@@ -228,13 +236,20 @@ class Game:
             self._delist(code)
         self.market.halted -= self.market.delisted
 
-        reasons = []
-        for code in self.market.listed():
-            if (not news or code != news.code) and abs(rates[code]) >= REASON_RATE:
-                reasons.append((code, rates[code], newsmod.reason(self.rng, code, rates[code], volume[code])))
+        # 등락 뉴스: 긴급 뉴스 종목을 뺀 나머지 중 1% 이상 움직인 종목을 큰 순서로
+        movers = sorted((c for c in self.market.listed()
+                         if (not news or c != news.code) and abs(rates[c]) >= MOVE_NEWS_RATE),
+                        key=lambda c: abs(rates[c]), reverse=True)
+        top = None
+        if movers:                                            # 가장 크게 움직인 1종목 → 한 줄 기사
+            c = movers[0]
+            top = (c, rates[c], self.writer.small_news(c, rates[c], volume[c]))
+        brief = [(c, rates[c], self.writer.small_reason(c, rates[c], volume[c]))   # 그다음 종목들 → 시황 한 줄
+                 for c in movers[1:1 + BRIEF_MAX]]
 
         self.news = None
-        return {'news': news, 'delisted': delisted, 'reasons': reasons, 'halted': sorted(self.market.halted)}
+        return {'news': news, 'delisted': delisted, 'top': top, 'brief': brief,
+                'halted': sorted(self.market.halted)}
 
     def _delist(self, code):
         # 상장폐지: 가격 0, 모든 보유 주식 소멸
