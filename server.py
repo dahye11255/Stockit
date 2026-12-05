@@ -33,6 +33,8 @@ hello_ok = set()     # 버전 확인(CONN:HELLO)을 마친 소켓
 host_id = None       # 방장 ID
 game = Game()        # 계좌·시세·게임 상태
 who_cache = {}       # 소켓 → 이름 (로그 출력용)
+alive = set()        # 접속 중인 소켓 (정리를 한 번만 하기 위해)
+kicked = set()       # 강퇴 처리 중인 소켓 (로그에 '강퇴'로 남기기 위해)
 
 
 # ── 보내기 ──────────────────────────────────────────
@@ -151,24 +153,29 @@ def conn_quit(cs, me, args):
 
 
 def conn_kick(cs, me, args):
-    # CONN:KICK:lee — (관리자) 강퇴 대상에게 사유를 보내고 연결을 끊는다.
+    # CONN:KICK:lee — (관리자) 강퇴 대상에게 사유를 보내고 그 자리에서 바로 정리한다.
+    # 대상 스레드가 깨어나길 기다리지 않는다 → 강퇴 즉시 ID가 비고 방장도 바로 넘어간다.
     with lock:
         target = clients.get(args[0])
     if target is None:
         return fail(cs, 'CONN', 'KICK', 'No_Such_User')
+    with lock:
+        kicked.add(target)
     send(target, 'CONN', 'KICKED', '관리자에 의해 퇴장')
-    try:
-        target.shutdown(SHUT_RDWR)                 # 그 사람 스레드의 recv가 끝나며 remove_client가 정리
-    except OSError:
-        pass
+    remove_client(target)
     ok(cs, 'CONN', 'KICK', args[0])
 
 
 def remove_client(cs):
-    # 어떻게 끝나든(QUIT·강퇴·끊김) 정리는 여기 한 곳에서 한다.
+    # 어떻게 끝나든(QUIT·강퇴·끊김) 정리는 여기 한 곳에서 한다. 여러 번 불려도 한 번만 정리한다.
     global host_id, admin_sock
     name, new_host, targets, count = None, None, [], 0
     with lock:
+        if cs not in alive:                              # 이미 정리됨 (예: 강퇴 후 그 사람 스레드가 끝날 때)
+            return
+        alive.discard(cs)
+        why = '강퇴' if cs in kicked else '퇴장'
+        kicked.discard(cs)
         hello_ok.discard(cs)
         who_cache.pop(cs, None)
         if cs is admin_sock:
@@ -186,15 +193,21 @@ def remove_client(cs):
                         new_host = host_id
             targets = everyone()
             count = len(clients)
-    try:
-        cs.close()
-    except OSError:
-        pass
-    log.info('퇴장 %s', name or '(미등록)')
+    close_socket(cs)
+    log.info('%s %s', why, name or '(미등록)')
     if name and name != 'admin':
         broadcast(targets, 'CONN', 'LEFT', name, count)
         if new_host:
             broadcast(targets, 'CONN', 'HOST', new_host)
+
+
+def close_socket(cs):
+    # shutdown은 리눅스에서, close는 윈도우에서 다른 스레드의 recv를 깨운다 → 둘 다 한다.
+    for step in (lambda: cs.shutdown(SHUT_RDWR), cs.close):
+        try:
+            step()
+        except OSError:
+            pass
 
 
 # ═══ GAME 게임 진행 ══════════════════════════════════
@@ -219,6 +232,7 @@ def game_start(cs, me, args):
 
 
 def game_loop():
+    global game
     # 게임 스레드: 장 열림(+힌트) → sleep → (lock 안에서) 장 마감·시세·뉴스·상장폐지 계산 → 발표 → 반복
     with lock:
         targets = everyone()
@@ -256,6 +270,12 @@ def game_loop():
     final_text = ','.join(f'{n}={final}/{profit:+d}' for n, _, _, _, final, profit in rows)
     broadcast(targets, 'GAME', 'END', final_text or '-')
 
+    with lock:                                     # 새 판 준비: 지금 접속한 사람으로 대기실 상태로 되돌린다
+        game = Game()
+        for name in clients:
+            game.add_player(name)
+    log.info('게임 종료 → 대기 상태 (방장이 GAME:START 하면 새 게임)')
+
 
 def announce_close(targets, n, result, tick, top3):
     # 장 마감 발표 순서: 마감 → 속보 → 시세 → 이유 → 상장폐지 → 거래 정지 → 중간 순위
@@ -268,7 +288,7 @@ def announce_close(targets, n, result, tick, top3):
         broadcast(targets, 'NEWS', 'REASON', code, f'{rate * 100:+.1f}', text)
     for code, why in result['delisted']:
         broadcast(targets, 'MARKET', 'DELIST', code, why)
-    for code in result['halted']:
+    for code in result['halted'] if n < ROUNDS else []:   # 마지막 라운드 뒤에는 정지할 라운드가 없다
         broadcast(targets, 'MARKET', 'HALT', code, n + 1)
     broadcast(targets, 'MARKET', 'RANK', n, top3)
 
@@ -474,6 +494,8 @@ def client_acpt(server_sock):
         except OSError:
             break
         log.info('연결 수락 %s:%s', *addr)
+        with lock:
+            alive.add(cs)
         Thread(target=client_com, args=(cs,), daemon=True).start()
 
 

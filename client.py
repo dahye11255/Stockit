@@ -224,7 +224,8 @@ def show_push(line, f):
         board = '\n'.join(f'  {i}. {n} {won(v.split("/")[0])}원 (수익 {signed(v.split("/")[1])}원)'
                           + (paint('  ← 나', 'yellow') if n == MY_ID else '')
                           for i, (n, v) in enumerate(rows, 1))
-        return paint('===== 게임 종료 · 최종 순위 =====', 'cyan') + f'\n{board}'
+        tip = '\n방장이 start 를 입력하면 새 게임을 시작합니다' if MY_ID != 'admin' else ''
+        return paint('===== 게임 종료 · 최종 순위 =====', 'cyan') + f'\n{board}{tip}'
     # TRADE
     if key == ('TRADE', 'FROZEN'):
         if d[1] == MY_ID:
@@ -287,6 +288,11 @@ def receiver(sock):
                     show(line.decode().strip())
                 except (IndexError, ValueError):
                     print(line.decode().strip())
+                if line.startswith(b'CONN:KICKED'):     # 강퇴되면 바로 연결을 닫는다
+                    print('엔터를 누르면 종료됩니다.')
+                    stop.set()
+                    sock.close()
+                    return
     except OSError:
         if not stop.is_set():
             print('\n수신 오류. 엔터를 누르면 종료됩니다.')
