@@ -1,7 +1,8 @@
 # client.py — StockBattle 클라이언트 (플레이어·관리자 공용)
-# 실행: python client.py [서버IP] [-v] [--no-color]
+# 실행: python client.py [서버IP] [-v] [--no-color] [--plain]
 #        -v         : 받은 프로토콜 원문도 함께 표시
 #        --no-color : 색 끄기 (색이 깨져 보이는 터미널용)
+#        --plain    : 입력 줄 고정 끄기 (화면이 깨져 보이는 터미널용)
 #
 # 구조: 메인 스레드(입력 → 프로토콜 메시지로 변환 → 전송) + 수신 스레드(받은 줄 → 화면 표시)
 #
@@ -10,12 +11,14 @@
 #   ③ 보내기 전 입력 검사 (없는 종목·잘못된 수량은 바로 안내)  ④ 남은 시간 확인 (time)
 #   ⑤ 색 표시 (상승 빨강·하락 파랑·속보 노랑·실패 빨강)     ⑥ 역할별 도움말 (플레이어 / 관리자)
 #   ⑦ ID가 겹치면 접속을 끊지 않고 다른 ID로 다시 등록 (id 새이름)
+#   ⑧ 입력 줄 고정: 맨 아랫줄은 입력 전용, 받은 메시지는 그 위에만 찍힌다 → 치던 글자가 섞이지 않음
 
 import os
+import shutil
 import sys
 import time
 from socket import *
-from threading import Thread, Event
+from threading import Thread, Event, Lock
 from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, send_line
 
 stop = Event()
@@ -23,6 +26,57 @@ SHOW_RAW = '-v' in sys.argv
 COLOR = '--no-color' not in sys.argv
 if COLOR and os.name == 'nt':
     os.system('')                    # Windows 명령 프롬프트에서 색(ANSI) 표시를 켠다
+
+class Screen:
+    # 화면 맨 아랫줄을 입력 전용으로 고정한다 (ANSI 스크롤 영역).
+    #   1 ~ (높이-1)줄 : 받은 메시지가 쌓이며 위로 밀려 올라가는 영역
+    #   마지막 줄      : '> ' 입력 줄 — 메시지가 와도 치던 글자가 그대로 남는다
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.lock = Lock()           # 수신 스레드와 메인 스레드가 동시에 화면에 쓰지 않도록
+        self.height = 0
+
+    def _fit(self):
+        h = shutil.get_terminal_size().lines
+        if h != self.height:         # 처음이거나 창 크기가 바뀌면 영역을 다시 잡는다
+            self.height = h
+            sys.stdout.write(f'\033[1;{h - 1}r')
+
+    def start(self):
+        if self.enabled:
+            sys.stdout.write('\033[2J')        # 화면 지우기
+            self._fit()
+            self.prompt()
+
+    def out(self, text):
+        with self.lock:
+            if not self.enabled:
+                print(text, flush=True)
+                return
+            self._fit()
+            # 커서 저장 → 메시지 영역 마지막 줄로 → 한 줄 올리고 출력 → 커서를 입력 줄로 되돌림
+            sys.stdout.write(f'\0337\033[{self.height - 1};1H\n{text}\0338')
+            sys.stdout.flush()
+
+    def prompt(self):
+        if self.enabled:
+            with self.lock:
+                self._fit()
+                sys.stdout.write(f'\033[{self.height};1H\033[2K> ')
+                sys.stdout.flush()
+
+    def stop(self):
+        if self.enabled:
+            sys.stdout.write(f'\033[r\033[{self.height};1H\n')
+            sys.stdout.flush()
+
+
+screen = Screen(enabled=False)       # 실행할 때 켠다 (main)
+
+
+def say(text):
+    screen.out(text)
+
 
 MY_ID = None         # 내 ID ('admin'이면 관리자)
 last_prices = {}     # 등락률 표시용 직전 시세
@@ -53,7 +107,7 @@ HELP_PLAYER = """───────── 명령어 (한글로 써도 됩니�
   price   | 시세    rank | 순위    time | 시간 (남은 시간)
   freeze lee    | 방해 lee        lee의 다음 라운드 주문 막기 (게임 중 1번)
   to lee 내용   | 귓 lee 내용     귓속말  (to lee,park 내용 → 여러 명)
-  그냥 입력                       방 채팅
+  그냥 입력  (또는 chat 내용)     방 채팅
   help | 도움말    q | 종료
   종목: HANB 한빛전자 · NURI 누리바이오 · STAR 별빛게임즈 · BADA 바다해운
 ─────────────────────────────────────────────"""
@@ -78,7 +132,7 @@ ALIASES = {          # 한글 명령어 → 영문 명령어
 
 # ── 화면 표시 도우미 ─────────────────────────────────
 
-COLORS = {'red': '31', 'blue': '34', 'yellow': '33', 'green': '32', 'magenta': '35', 'cyan': '36'}
+COLORS = {'red': '31', 'blue': '34', 'yellow': '33', 'green': '32', 'magenta': '35', 'cyan': '36', 'gray': '90'}
 
 
 def paint(text, color):
@@ -279,11 +333,11 @@ def show(line):
     f = line.split(SEP)
     text = show_reply(line, f) if f[0] in ('Success', 'Fail') else show_push(line, f)
     if text:
-        print(text)
+        say(text)
     elif text is None:
-        print(line)
+        say(line)
     if SHOW_RAW and text is not None:
-        print('   <', line)
+        say(paint(f'   < {line}', 'gray'))
 
 
 def receiver(sock):
@@ -292,7 +346,7 @@ def receiver(sock):
         while not stop.is_set():
             data = sock.recv(BUFSIZE)
             if not data:
-                print('\n서버와 연결이 끊어졌습니다. 엔터를 누르면 종료됩니다.')
+                say('서버와 연결이 끊어졌습니다. 엔터를 누르면 종료됩니다.')
                 break
             buf += data
             while b'\n' in buf:                 # 서버와 같은 방식으로 줄 단위 분리
@@ -300,22 +354,22 @@ def receiver(sock):
                 try:
                     show(line.decode().strip())
                 except (IndexError, ValueError):
-                    print(line.decode().strip())
+                    say(line.decode().strip())
                 if line.startswith(b'CONN:KICKED'):     # 강퇴되면 바로 연결을 닫는다
-                    print('엔터를 누르면 종료됩니다.')
+                    say('엔터를 누르면 종료됩니다.')
                     stop.set()
                     sock.close()
                     return
     except OSError:
         if not stop.is_set():
-            print('\n수신 오류. 엔터를 누르면 종료됩니다.')
+            say('수신 오류. 엔터를 누르면 종료됩니다.')
     stop.set()
 
 
 # ── 입력 → 프로토콜 ─────────────────────────────────
 
 def warn(msg):
-    print(paint(f'[안내] {msg}', 'yellow'))
+    say(paint(f'[안내] {msg}', 'yellow'))
     return None
 
 
@@ -362,6 +416,10 @@ def to_protocol(msg):
         if len(words) < 4:
             return warn('형식: event HANB -12 공장 화재   (변동률 % 또는 DELIST)')
         return ['NEWS', 'EVENT', words[1].upper(), words[2].upper(), msg.split(None, 3)[3]]
+    if cmd in ('chat', '채팅'):                    # 명령처럼 보이는 글도 채팅으로 보내고 싶을 때
+        return ['MSG', 'ALL', msg.split(None, 1)[1]] if len(words) >= 2 else warn('형식: chat 내용')
+    if any(k in cmd for k in ('매수', '매도')) or cmd.upper() in known_codes:
+        return warn('명령 형식이 아닌 것 같아요. 예) 매수 STAR 10   (채팅으로 보내려면: chat 내용)')
     return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅
 
 
@@ -385,6 +443,8 @@ if __name__ == '__main__':
         print(f'서버({server_host}:{PORT})에 연결할 수 없습니다. 서버를 먼저 켰는지 확인하세요.')
         sys.exit()
 
+    screen.enabled = '--plain' not in sys.argv and sys.stdout.isatty()
+    screen.start()
     send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
         MY_ID = 'admin'
@@ -394,20 +454,23 @@ if __name__ == '__main__':
     Thread(target=receiver, args=(sock,), daemon=True).start()
 
     while not stop.is_set():
+        screen.prompt()
         try:
             msg = input().strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             break
         if stop.is_set():
             break
         if not msg:
             continue
+        if screen.enabled:                                  # 입력 줄은 지워지므로 친 내용을 기록에 남긴다
+            say(paint(f'> {msg}', 'gray'))
         word = ALIASES.get(msg, msg.lower())                # 한 단어로만 친 경우의 명령
         if word == 'q':
             send_line(sock, 'CONN', 'QUIT')
             break
         if word == 'help':
-            print(HELP_ADMIN if MY_ID == 'admin' else HELP_PLAYER)
+            say(HELP_ADMIN if MY_ID == 'admin' else HELP_PLAYER)
             continue
         if msg.startswith('raw '):                          # 테스트용: 프로토콜 원문 그대로
             sock.sendall((msg[4:] + '\n').encode())
@@ -421,4 +484,5 @@ if __name__ == '__main__':
 
     stop.set()
     sock.close()
+    screen.stop()
     print('종료')
