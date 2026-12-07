@@ -12,14 +12,16 @@
 #   ⑤ 색 표시 (상승 빨강·하락 파랑·속보 노랑·실패 빨강)     ⑥ 역할별 도움말 (플레이어 / 관리자)
 #   ⑦ ID가 겹치면 접속을 끊지 않고 다른 ID로 다시 등록 (id 새이름)
 #   ⑧ 입력 줄 고정: 맨 아랫줄은 입력 전용, 받은 메시지는 그 위에만 찍힌다 → 치던 글자가 섞이지 않음
+#   ⑨ 라운드 결과 카드: 장 마감 때 오는 시세·속보·뉴스·시황·순위를 모았다가 한 덩어리로 출력
 
 import os
 import shutil
 import sys
 import time
+import unicodedata
 from socket import *
 from threading import Thread, Event, Lock
-from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, MAX_ID, MAX_TEXT, ID_BANNED, send_line
+from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, MAX_ID, MAX_TEXT, ID_BANNED, STOCK_NAMES, send_line
 
 stop = Event()
 SHOW_RAW = '-v' in sys.argv
@@ -176,29 +178,81 @@ def parse_prices(text):
     return out
 
 
-def price_board(prices):
-    parts = []
+def width(s):
+    # 화면에서 차지하는 칸 수 (한글은 2칸)
+    return sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1 for ch in s)
+
+
+def pad(s, w):
+    return s + ' ' * max(0, w - width(s))
+
+
+def price_rows(prices, marks=None):
+    # 세로 시세표 한 줄씩:  HANB 한빛전자    70,260  ▲1.8%  속보
+    marks = marks or {}
+    rows = []
     for code, p in prices.items():
+        name = pad(f'{code} {STOCK_NAMES.get(code, "")}', 17)
         prev = last_prices.get(code)
         if p == 0:
-            parts.append(f'{code} ' + paint('상장폐지', 'magenta'))
+            change = paint('상장폐지', 'magenta')
         elif prev:
-            rate = round((p - prev) / prev * 100, 1)       # 반올림 후 0.0이면 화살표 없이
-            if rate > 0:
-                parts.append(f'{code} {won(p)}' + paint(f'(▲{rate:.1f}%)', 'red'))
-            elif rate < 0:
-                parts.append(f'{code} {won(p)}' + paint(f'(▼{-rate:.1f}%)', 'blue'))
-            else:
-                parts.append(f'{code} {won(p)}(0.0%)')
+            rate = round((p - prev) / prev * 100, 1)        # 반올림 후 0.0이면 화살표 없이
+            change = (paint(f'▲{rate:.1f}%', 'red') if rate > 0 else
+                      paint(f'▼{-rate:.1f}%', 'blue') if rate < 0 else '  0.0%')
         else:
-            parts.append(f'{code} {won(p)}')
+            change = ''
+        price = f'{won(p):>8}' if p else ' ' * 8
+        tag = f'  {marks[code]}' if code in marks else ''
+        rows.append(f'{name}{price}  {change}{tag}')
     last_prices.update(prices)
-    return ' | '.join(parts)
+    return rows
 
 
 def ranking(text):
     rows = [r.split('=') for r in text.split(',') if '=' in r]
     return '  '.join(f'{i}. {n} {won(v)}' for i, (n, v) in enumerate(rows, 1))
+
+
+card = None         # 장 마감 ~ 중간 순위 사이에 오는 메시지를 모으는 곳
+
+
+def card_lines(title, body):
+    bar = paint('┃', 'cyan')
+    top = paint(f'┏━━━━━━━━━━ {title} ━━━━━━━━━━', 'cyan')
+    return '\n'.join([top] + [f'{bar} {line}' for line in body] + [paint('┗' + '━' * 34, 'cyan')])
+
+
+def render_card():
+    # 모아 둔 라운드 결과를 카드 하나로
+    global card
+    k, card = card, None
+    marks = {}
+    if k['break']:
+        marks[k['break'][0]] = paint('속보', 'yellow')
+    for code in k['halt']:
+        marks[code] = paint('다음 라운드 정지', 'magenta')
+    body = price_rows(k['prices'], marks) if k['prices'] else []
+    if k['break']:
+        code, rate, text = k['break']
+        tail = '상장폐지' if rate == 'DELIST' else f'{rate}%'
+        body.append(paint(f'속보 {text} ({code} {tail})', 'yellow'))
+    for code, why in k['delist']:
+        body.append(paint(f'상폐 {code} {why} — 보유 주식 소멸', 'magenta'))
+    if k['reason']:
+        code, rate, text = k['reason']
+        body.append(f'뉴스 {text} ({code} {arrow(rate)})')
+    if k['brief']:
+        body.append('시황 ' + k['brief'])
+    if k['rank'] is not None:
+        body.append(f'순위 {ranking(k["rank"])}')
+    return card_lines(f'{k["n"]}라운드 결과', body)
+
+
+def flush_card():
+    # 카드가 덜 찼는데 다음 단계로 넘어가면(예외 상황) 그때까지 모은 것이라도 출력
+    if card:
+        say(render_card())
 
 
 def remaining():
@@ -243,7 +297,11 @@ def show_reply(line, f):
         return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원 ({signed(profit)}원)'
     # MARKET
     if key == ('MARKET', 'PRICE'):
-        return f'[시세 #{r[0]}] ' + ' | '.join(f'{k} {won(v) if v else "상장폐지"}' for k, v in parse_prices(r[1]).items())
+        prices = parse_prices(r[1])
+        saved = dict(last_prices)                       # 조회는 등락 기준을 바꾸지 않는다
+        rows = price_rows(prices)
+        last_prices.clear(); last_prices.update(saved)
+        return f'[시세 · {r[0]}라운드]\n' + '\n'.join(rows)
     if key == ('MARKET', 'RANK'):
         return f'[순위] {ranking(r[0])}'
     # NEWS
@@ -261,6 +319,7 @@ def show_reply(line, f):
 
 def show_push(line, f):
     # 푸시: 카테고리:동작:...  → 카테고리별로 표시
+    global card
     key, d = (f[0], f[1]), f[2:]
     # CONN
     if key == ('CONN', 'JOIN'):
@@ -278,46 +337,70 @@ def show_push(line, f):
         prices = parse_prices(d[2])
         known_codes.clear()
         known_codes.update(prices)
-        return paint(f'===== 게임 시작: {d[0]}라운드 x {d[1]}초 =====', 'cyan') + '\n[시작가] ' + price_board(prices)
+        return card_lines(f'게임 시작 · {d[0]}라운드 × {d[1]}초', ['시작가'] + price_rows(prices))
     if key == ('GAME', 'OPEN'):
+        flush_card()
         round_info['no'], round_info['end'] = int(d[0]), time.time() + int(d[1])
-        return paint(f'--- {d[0]}라운드 장 열림 ({d[1]}초) ---', 'cyan')
+        return paint(f'── {d[0]}라운드 장 열림 · {d[1]}초 ── 주문하세요', 'cyan')
     if key == ('GAME', 'CLOSE'):
         round_info['end'] = None
-        return paint(f'--- {d[0]}라운드 장 마감 ---', 'cyan')
+        card = {'n': d[0], 'prices': None, 'break': None, 'reason': None, 'brief': None,
+                'delist': [], 'halt': [], 'rank': None}
+        return ''                                   # 카드에 모았다가 중간 순위 때 한 번에 출력
     if key == ('GAME', 'SETTLE'):
-        return (paint('===== 내 정산 =====', 'cyan') +
-                f'\n보유 주식 매도 {won(d[0])}원 · 수수료 {won(d[1])}원 · 세금 {won(d[2])}원'
-                f'\n최종 자산 {won(d[3])}원 (수익 {signed(d[4])}원)')
+        flush_card()
+        rows = [('보유 주식 매도', d[0]), ('수수료 0.1%', d[1]), ('세금 수익의 10%', d[2]), ('최종 자산', d[3])]
+        body = [f'{pad(label, 16)}{won(v):>10}원' for label, v in rows]
+        body[-1] += f'  (수익 {signed(d[4])}원)'
+        return card_lines('내 정산', body)
     if key == ('GAME', 'END'):
+        flush_card()
         round_info['end'] = None
         rows = [r.split('=') for r in d[0].split(',') if '=' in r]
-        board = '\n'.join(f'  {i}. {n} {won(v.split("/")[0])}원 (수익 {signed(v.split("/")[1])}원)'
-                          + (paint('  ← 나', 'yellow') if n == MY_ID else '')
-                          for i, (n, v) in enumerate(rows, 1))
-        tip = '\n방장이 start 를 입력하면 새 게임을 시작합니다' if MY_ID != 'admin' else ''
-        return paint('===== 게임 종료 · 최종 순위 =====', 'cyan') + f'\n{board}{tip}'
+        body = [f'{i}. {pad(n, 12)} {won(v.split("/")[0]):>10}원  (수익 {signed(v.split("/")[1])}원)'
+                + (paint('  ← 나', 'yellow') if n == MY_ID else '')
+                for i, (n, v) in enumerate(rows, 1)]
+        if MY_ID != 'admin':
+            body.append('방장이 start 를 입력하면 새 게임을 시작합니다')
+        return card_lines('게임 종료 · 최종 순위', body)
     # TRADE
     if key == ('TRADE', 'FROZEN'):
         if d[1] == MY_ID:
             return paint(f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다', 'magenta')
         return f'[방해] {d[0]} 님이 {d[1]} 님을 묶었습니다 ({d[2]}라운드 주문 금지)'
-    # MARKET
+    # MARKET · NEWS — 장 마감 중이면 카드에 모은다
     if key == ('MARKET', 'TICK'):
-        return f'[시세 #{d[0]}] ' + price_board(parse_prices(d[1]))
+        if card is not None:
+            card['prices'] = parse_prices(d[1])
+            return ''
+        return f'[시세 #{d[0]}]\n' + '\n'.join(price_rows(parse_prices(d[1])))
     if key == ('MARKET', 'RANK'):
+        if card is not None:
+            card['rank'] = d[1]
+            return render_card()
         return f'[중간 순위] {ranking(d[1])}'
     if key == ('MARKET', 'DELIST'):
+        if card is not None:
+            card['delist'].append((d[0], line.split(SEP, 3)[3]))
+            return ''
         return paint(f'[상장폐지] {d[0]} — {line.split(SEP, 3)[3]} · 보유 주식은 모두 사라집니다', 'magenta')
     if key == ('MARKET', 'HALT'):
+        if card is not None:
+            card['halt'].append(d[0])
+            return ''
         return paint(f'[거래 정지] {d[0]} — {d[1]}라운드에는 거래할 수 없습니다', 'magenta')
-    # NEWS
     if key == ('NEWS', 'BREAK'):
+        if card is not None:
+            card['break'] = (d[0], d[1], line.split(SEP, 4)[4])
+            return ''
         rate = '상장폐지' if d[1] == 'DELIST' else f'{d[1]}%'
         return paint(f'[속보] {line.split(SEP, 4)[4]} → {d[0]} {rate}', 'yellow')
     if key == ('NEWS', 'HINT'):
         return paint(f'[힌트] {line.split(SEP, 4)[4]} (나에게만 온 정보)', 'yellow')
     if key == ('NEWS', 'REASON'):
+        if card is not None:
+            card['reason'] = (d[0], d[1], line.split(SEP, 4)[4])
+            return ''
         return f'[뉴스] {line.split(SEP, 4)[4]} ({d[0]} {arrow(d[1])})'
     if key == ('NEWS', 'BRIEF'):
         items = []
@@ -325,6 +408,9 @@ def show_push(line, f):
             code, rest = item.split('=', 1)
             rate, keyword = rest.split('/', 1)
             items.append(f'{code} {arrow(rate)} {keyword}')
+        if card is not None:
+            card['brief'] = ' · '.join(items)
+            return ''
         return '[시황] ' + ' · '.join(items)
     # MSG
     if key == ('MSG', 'TO'):

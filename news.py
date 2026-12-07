@@ -12,7 +12,7 @@ from collections import namedtuple
 # code: 종목, kind: GOOD(호재) / BAD(악재) / DELIST(상장폐지), rate: 변동률(DELIST는 -1.0), text: 기사 문장
 News = namedtuple('News', 'code kind rate text')
 
-NAMES = {'HANB': '한빛전자', 'NURI': '누리바이오', 'STAR': '별빛게임즈', 'BADA': '바다해운'}
+from protocol import STOCK_NAMES as NAMES   # 종목 이름은 서버·클라이언트 공용 정의를 쓴다
 
 # ── 종목별 단어 ──────────────────────────────────────
 #   who        : 기사 주체
