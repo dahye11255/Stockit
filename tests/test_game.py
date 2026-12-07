@@ -138,6 +138,24 @@ class TestNews(unittest.TestCase):
                 g.close_round()
             self.assertTrue(any(got), seed)
 
+    def test_seed_fixes_news_schedule(self):
+        # 같은 seed면 거래를 다르게 해도 긴급 뉴스 라운드·종목이 같다 (시연 연습용)
+        def play(seed, trade):
+            g = Game(seed=seed)
+            g.add_player('kim')
+            g.add_player('lee')
+            g.state, g.rounds = 'RUNNING', 6
+            out = []
+            for n in range(1, 7):
+                hint_to = g.open_round(n)
+                if trade:
+                    g.buy('kim', 'BADA', 50)
+                out.append((n, g.news.code if g.news else None, hint_to))
+                g.close_round()
+            return out
+        self.assertEqual(play(7, trade=False), play(7, trade=True))
+        self.assertNotEqual(play(7, False), play(8, False))
+
     def test_hint_whenever_news(self):
         g = running_game()
         for n in range(1, 10):

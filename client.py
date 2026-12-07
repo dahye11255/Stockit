@@ -19,7 +19,7 @@ import sys
 import time
 from socket import *
 from threading import Thread, Event, Lock
-from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, send_line
+from protocol import HOST, PORT, SEP, BUFSIZE, VERSION, MAX_ID, MAX_TEXT, ID_BANNED, send_line
 
 stop = Event()
 SHOW_RAW = '-v' in sys.argv
@@ -96,7 +96,18 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
     'Frozen': '방해 아이템에 걸려 이번 라운드는 주문할 수 없습니다', 'Item_Used': '방해 아이템은 한 번만 쓸 수 있습니다',
     'Self_Target': '자기 자신에게는 쓸 수 없습니다', 'Already_Frozen': '이미 다음 라운드에 묶인 사람입니다',
     'Last_Round': '마지막 라운드에는 쓸 수 없습니다',
+    'Too_Long': f'본문은 {MAX_TEXT}자까지 보낼 수 있습니다',
     'Delisted': '상장폐지된 종목입니다', 'Bad_Rate': '변동률은 -50~50 사이 정수(0 제외) 또는 DELIST입니다',
+}
+
+NEXT_STEP = {        # 실패했을 때 다음에 할 일 안내 — (명령, 이유) 또는 이유만
+    (('CONN', 'ID'), 'ID_Taken'): '다른 ID로 다시 등록하세요:  id 새이름',
+    (('CONN', 'ID'), 'Bad_Format'): f'ID는 {MAX_ID}자 이하, 공백과 {ID_BANNED.strip()} 는 쓸 수 없습니다:  id 새이름',
+    (('CONN', 'ID'), 'Game_Running'): '게임이 끝나면 다시 등록하세요:  id 이름',
+    (('CONN', 'ADMIN'), 'Wrong_Password'): '다시 시도하세요:  admin 비밀번호',
+    (('CONN', 'ADMIN'), 'Already_Admin'): '플레이어로 참가하려면:  id 이름',
+    'Need_ID': '먼저 등록하세요:  id 이름  (관리자는 admin 비밀번호)',
+    'Not_Host': '방장이 start 를 입력해야 시작됩니다',
 }
 
 HELP_PLAYER = """───────── 명령어 (한글로 써도 됩니다) ─────────
@@ -205,9 +216,8 @@ def show_reply(line, f):
     status, key, r = f[0], (f[1], f[2]), f[3:]
     if status == 'Fail':
         text = paint(f'[실패] {f[1]}:{f[2]} — {REASONS.get(r[0], r[0])}', 'red')
-        if key == ('CONN', 'ID'):
-            text += '\n       → 다른 ID로 다시 등록하세요:  id 새이름'
-        return text
+        tip = NEXT_STEP.get((key, r[0])) or NEXT_STEP.get(r[0])
+        return text + (f'\n       → {tip}' if tip else '')
     # CONN
     if key == ('CONN', 'HELLO'):
         return f'[접속] 프로토콜 {r[0]} 확인'
@@ -215,6 +225,7 @@ def show_reply(line, f):
         MY_ID = r[0]
         return paint(f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원', 'green') + '\n' + HELP_PLAYER
     if key == ('CONN', 'ADMIN'):
+        MY_ID = 'admin'
         return paint('[관리자] 관리자 모드로 접속했습니다', 'green') + '\n' + HELP_ADMIN
     if key == ('CONN', 'KICK'):
         return f'[강퇴] {r[0]} 님을 내보냈습니다'
@@ -395,13 +406,17 @@ def to_protocol(msg):
     words[0] = cmd
     simple = {'start': ['GAME', 'START'], 'me': ['TRADE', 'ME'],
               'price': ['MARKET', 'PRICE'], 'rank': ['MARKET', 'RANK']}
-    if cmd in simple and len(words) == 1:
-        return simple[cmd]
+    if cmd in simple:
+        return simple[cmd] if len(words) == 1 else warn(f'{cmd} 는 뒤에 아무것도 붙이지 않습니다')
+    if cmd in ('to', 'notice', 'event', 'chat') and len(msg) > MAX_TEXT + 30:
+        return warn(f'본문은 {MAX_TEXT}자까지 보낼 수 있습니다')
+    if cmd == 'admin':
+        return ['CONN', 'ADMIN', words[1]] if len(words) == 2 else warn('형식: admin 비밀번호')
     if cmd in ('buy', 'sell'):
         order = check_order(words)
         return ['TRADE', cmd.upper()] + order if order else None
-    if cmd == 'time' and len(words) == 1:
-        return warn(remaining())
+    if cmd == 'time':
+        return warn(remaining()) if len(words) == 1 else warn('time 은 뒤에 아무것도 붙이지 않습니다')
     if cmd == 'id':
         return ['CONN', 'ID', words[1]] if len(words) == 2 else warn('형식: id 새이름')
     if cmd == 'freeze':
@@ -420,7 +435,26 @@ def to_protocol(msg):
         return ['MSG', 'ALL', msg.split(None, 1)[1]] if len(words) >= 2 else warn('형식: chat 내용')
     if any(k in cmd for k in ('매수', '매도')) or cmd.upper() in known_codes:
         return warn('명령 형식이 아닌 것 같아요. 예) 매수 STAR 10   (채팅으로 보내려면: chat 내용)')
+    if len(msg) > MAX_TEXT:
+        return warn(f'채팅은 {MAX_TEXT}자까지 보낼 수 있습니다')
     return ['MSG', 'ALL', msg]                    # 그 외 입력은 방 채팅
+
+
+def ask_login():
+    # 접속 방식 선택 + 관리자 비밀번호 또는 플레이어 ID 입력
+    mode = input('1) 플레이어  2) 관리자 : ').strip()
+    while mode not in ('1', '2'):
+        mode = input('1 또는 2를 입력하세요 : ').strip()
+    secret = my_id = None
+    if mode == '2':
+        secret = input('관리자 비밀번호: ').strip()
+        while not secret or SEP in secret:
+            secret = input('비밀번호를 입력하세요 (":" 제외): ').strip()
+    else:
+        my_id = input('내 ID 입력: ').strip()
+        while not (0 < len(my_id) <= MAX_ID) or any(ch in my_id for ch in ID_BANNED) or my_id.lower() == 'admin':
+            my_id = input(f'ID는 {MAX_ID}자 이하, 공백과 {ID_BANNED.strip()} 는 쓸 수 없습니다. 다시 입력: ').strip()
+    return mode, secret, my_id
 
 
 if __name__ == '__main__':
@@ -428,17 +462,16 @@ if __name__ == '__main__':
     server_host = args[0] if args else HOST
 
     print(paint('===== StockBattle =====', 'cyan'))
-    mode = input('1) 플레이어  2) 관리자 : ').strip()
-    if mode == '2':
-        secret = input('관리자 비밀번호: ').strip()
-    else:
-        my_id = input('내 ID 입력: ').strip()
-        while not my_id or any(ch in my_id for ch in ': ,') or my_id == 'admin':
-            my_id = input('ID에는 공백 · ":" · ","를 쓸 수 없습니다. 다시 입력: ').strip()
+    try:
+        mode, secret, my_id = ask_login()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit()
 
     sock = socket(AF_INET, SOCK_STREAM)
+    sock.settimeout(5)                                   # 잘못된 IP면 5초 안에 포기
     try:
         sock.connect((server_host, PORT))
+        sock.settimeout(None)
     except OSError:
         print(f'서버({server_host}:{PORT})에 연결할 수 없습니다. 서버를 먼저 켰는지 확인하세요.')
         sys.exit()
@@ -447,7 +480,6 @@ if __name__ == '__main__':
     screen.start()
     send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
-        MY_ID = 'admin'
         send_line(sock, 'CONN', 'ADMIN', secret)           # 2) 관리자 등록
     else:
         send_line(sock, 'CONN', 'ID', my_id)               # 2) 플레이어 등록

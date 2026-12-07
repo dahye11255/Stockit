@@ -10,18 +10,20 @@
 
 import argparse
 import logging
+import sys
 import news as newsmod
 import time
 from socket import *
 from threading import Thread, Lock
 
-from protocol import PORT, MAX_LINE, BUFSIZE, VERSION, REQUESTS, make_line, parse_request
+from protocol import PORT, MAX_LINE, BUFSIZE, VERSION, REQUESTS, MAX_ID, ID_BANNED, make_line, parse_request
 from game import Game, INIT_CASH
 
 MIN_PLAYERS = 2
 ROUNDS = 12          # 실행 인자로 바꿀 수 있음
 ROUND_SEC = 10
 ADMIN_PW = 'admin1234'
+SEED = None          # --seed 로 정하면 뉴스 순서가 매번 같다 (시연 연습용)
 
 log = logging.getLogger('sbp')
 
@@ -31,7 +33,7 @@ clients = {}         # 플레이어 {ID: 소켓} — 들어온 순서를 기억�
 admin_sock = None    # 관리자 소켓 (한 명)
 hello_ok = set()     # 버전 확인(CONN:HELLO)을 마친 소켓
 host_id = None       # 방장 ID
-game = Game()        # 계좌·시세·게임 상태
+game = None          # 계좌·시세·게임 상태 (main에서 만든다)
 who_cache = {}       # 소켓 → 이름 (로그 출력용)
 alive = set()        # 접속 중인 소켓 (정리를 한 번만 하기 위해)
 kicked = set()       # 강퇴 처리 중인 소켓 (로그에 '강퇴'로 남기기 위해)
@@ -101,11 +103,16 @@ def conn_hello(cs, me, args):
     return False
 
 
+def valid_id(name):
+    # ID는 순위표(kim=1000000/+0) 같은 필드 안에 들어가므로 구분자를 쓸 수 없다.
+    return 0 < len(name) <= MAX_ID and not any(ch in name for ch in ID_BANNED) and name.lower() != 'admin'
+
+
 def conn_id(cs, me, args):
     # CONN:ID:kim — 플레이어 등록. 첫 등록자가 방장.
     global host_id
     name = args[0]
-    if ' ' in name or ',' in name or name == 'admin':
+    if not valid_id(name):
         return fail(cs, 'CONN', 'ID', 'Bad_Format')
     with lock:
         if game.state != 'WAITING':
@@ -271,7 +278,7 @@ def game_loop():
     broadcast(targets, 'GAME', 'END', final_text or '-')
 
     with lock:                                     # 새 판 준비: 지금 접속한 사람으로 대기실 상태로 되돌린다
-        game = Game()
+        game = Game(seed=SEED)
         for name in clients:
             game.add_player(name)
     log.info('게임 종료 → 대기 상태 (방장이 GAME:START 하면 새 게임)')
@@ -480,7 +487,7 @@ def client_com(cs):
             running = True
             while b'\n' in buf:
                 line, buf = buf.split(b'\n', 1)
-                if not msg_proc(cs, line.decode().strip()):
+                if not msg_proc(cs, line.decode('utf-8', errors='replace').strip()):   # 깨진 바이트도 끊지 않고 형식 오류로 응답
                     running = False
                     break
             if not running:
@@ -508,8 +515,12 @@ if __name__ == '__main__':
     ap.add_argument('--rounds', type=int, default=ROUNDS, help='라운드 수 (기본 12)')
     ap.add_argument('--sec', type=int, default=ROUND_SEC, help='라운드 길이 초 (기본 10)')
     ap.add_argument('--admin-pw', default=ADMIN_PW, help='관리자 비밀번호 (기본 admin1234)')
+    ap.add_argument('--seed', type=int, default=None, help='무작위 고정 (같은 값이면 뉴스 순서가 같음)')
     args = ap.parse_args()
-    ROUNDS, ROUND_SEC, ADMIN_PW = args.rounds, args.sec, args.admin_pw
+    if args.rounds < 1 or args.sec < 1:
+        ap.error('--rounds 와 --sec 는 1 이상이어야 합니다')
+    ROUNDS, ROUND_SEC, ADMIN_PW, SEED = args.rounds, args.sec, args.admin_pw, args.seed
+    game = Game(seed=SEED)
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%H:%M:%S',
                         handlers=[logging.FileHandler('server.log', encoding='utf-8'),
@@ -517,13 +528,20 @@ if __name__ == '__main__':
 
     server_sock = socket(AF_INET, SOCK_STREAM)
     server_sock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-    server_sock.bind(('', PORT))
+    try:
+        server_sock.bind(('', PORT))
+    except OSError:
+        print(f'포트 {PORT}을 쓸 수 없습니다. 이미 켜진 서버 창이 있는지 확인하세요.')
+        sys.exit(1)
     server_sock.listen(10)
-    log.info('StockBattle 서버 시작 (포트 %d, %s, %d라운드 x %d초) — 엔터를 누르면 종료',
-             PORT, VERSION, ROUNDS, ROUND_SEC)
+    log.info('StockBattle 서버 시작 (포트 %d, %s, %d라운드 x %d초%s) — 엔터를 누르면 종료',
+             PORT, VERSION, ROUNDS, ROUND_SEC, f', seed {SEED}' if SEED is not None else '')
 
     Thread(target=client_acpt, args=(server_sock,), daemon=True).start()
-    input()
+    try:
+        input()
+    except (KeyboardInterrupt, EOFError):      # Ctrl+C 로 꺼도 정리하고 끝낸다
+        pass
 
     with lock:
         socks = [s for _, s in everyone()]

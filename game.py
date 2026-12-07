@@ -91,17 +91,21 @@ class Market:
 
 class Game:
     # 게임 전체 상태. 판정 결과를 (성공 여부, 값)으로 돌려주고, 전송은 서버가 한다.
-    def __init__(self, rng=None):
+    def __init__(self, rng=None, seed=None):
+        # seed를 주면 시세·뉴스 일정·문장에 각각 다른 고정 난수를 쓴다
+        # → 플레이어가 어떻게 거래하든 긴급 뉴스가 나오는 라운드·종목은 매번 같다 (시연 연습용)
+        if seed is not None:
+            rng = random.Random(seed)
         self.market = Market(rng)
         self.accounts = {}          # {이름: Account}
         self.state = 'WAITING'      # WAITING → RUNNING → ENDED
         self.round_no = 0
         self.market_open = False
-        self.rng = self.market.rng
+        self.rng = random.Random(seed + 1) if seed is not None else self.market.rng      # 뉴스 일정·힌트
         self.start_prices = dict(self.market.prices)
         self.news = None            # 이번 라운드에 터질 긴급 뉴스 (장 마감 때 발표·반영)
         self.block_has_news = False # 지금 3라운드 묶음에 긴급 뉴스가 나왔는지
-        self.writer = newsmod.NewsWriter(self.rng)
+        self.writer = newsmod.NewsWriter(random.Random(seed + 2) if seed is not None else self.rng)
         self.rounds = 12            # 전체 라운드 수 (서버가 시작할 때 정한다)
         self.item_used = set()      # 방해 아이템(FREEZE)을 이미 쓴 사람
         self.frozen = set()         # 이번 라운드 주문이 막힌 사람
@@ -190,7 +194,7 @@ class Game:
         last_of_block = n % NEWS_BLOCK == 0 or n == self.rounds
         self.news = None
         if self.rng.random() < NEWS_CHANCE or (last_of_block and not self.block_has_news):
-            self.news = self.writer.big_news(self.market.listed())
+            self.news = self.writer.big_news(self.market.listed(), self.rng)
         if self.news is None:
             return None
         self.block_has_news = True

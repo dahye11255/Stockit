@@ -83,16 +83,18 @@ class NewsWriter:
 
     # ── 긴급 뉴스 (원인형: 뉴스가 먼저 정해지고 그 때문에 시세가 움직인다) ──
 
-    def big_news(self, codes):
+    def big_news(self, codes, rng=None):
         # 상장된 종목 중 하나에 긴급 뉴스. 종목이 없으면 None.
+        # 종목·종류·변동률은 rng(게임의 뉴스 일정용)로, 문장 단어는 작성기 rng로 고른다.
         if not codes:
             return None
-        code = self.rng.choice(sorted(codes))
-        kind = self.rng.choices(list(KIND_WEIGHTS), weights=list(KIND_WEIGHTS.values()))[0]
+        rng = rng or self.rng
+        code = rng.choice(sorted(codes))
+        kind = rng.choices(list(KIND_WEIGHTS), weights=list(KIND_WEIGHTS.values()))[0]
         if kind == 'GOOD':
-            rate = self.rng.randint(*GOOD_RATE) / 100
+            rate = rng.randint(*GOOD_RATE) / 100
         elif kind == 'BAD':
-            rate = -self.rng.randint(*BAD_RATE) / 100
+            rate = -rng.randint(*BAD_RATE) / 100
         else:
             rate = -1.0
         event_key = {'GOOD': 'good_big', 'BAD': 'bad_big', 'DELIST': 'delist'}[kind]

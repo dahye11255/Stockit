@@ -25,6 +25,9 @@ PORT = 5000
 SEP = ':'            # 필드 구분자
 BUFSIZE = 1024       # recv 한 번에 받을 최대 바이트
 MAX_LINE = 4096      # '\n' 없이 이만큼 쌓이면 비정상 데이터로 보고 연결을 끊는다
+MAX_ID = 12          # ID 최대 길이
+MAX_TEXT = 200       # 채팅·귓속말·공지·뉴스 본문 최대 길이
+ID_BANNED = ' :,=/*' # ID에 쓸 수 없는 글자 (공백과 프로토콜 구분자)
 
 # ── 요청 명세 ─────────────────────────────────────────
 # (카테고리, 동작) → (보낼 수 있는 사람, 인자 수, 마지막에 자유 텍스트가 붙는지)
@@ -84,6 +87,8 @@ def parse_request(line):
         need = nargs
     if len(args) != need or not all(args):
         return cat, act, args, 'Bad_Format'
+    if has_text and len(args[-1]) > MAX_TEXT:
+        return cat, act, args, 'Too_Long'
     return cat, act, args, None
 
 
