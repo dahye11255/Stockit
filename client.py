@@ -1,8 +1,14 @@
 # client.py — StockBattle 클라이언트 (플레이어·관리자 공용)
-# 실행: python client.py [서버IP] [-v] [--no-color] [--plain]
+# 실행: python client.py [서버IP] [-v] [--no-color] [--no-board] [--plain]
 #        -v         : 받은 프로토콜 원문도 함께 표시
 #        --no-color : 색 끄기 (색이 깨져 보이는 터미널용)
-#        --plain    : 입력 줄 고정 끄기 (화면이 깨져 보이는 터미널용)
+#        --no-board : 상단 상태판 끄기 → 라운드 결과를 카드로 출력
+#        --plain    : 화면 제어 모두 끄기 (상태판·입력 줄 고정 없음, 화면이 깨지는 터미널용)
+#
+# 화면 구성 (창이 20줄·60칸 이상이면)
+#   ┌ 1~10줄  상단 상태판: 라운드·남은 시간·시세표·내 자산·보유 주식 — 그 자리에서 갱신
+#   ├ 11줄~   메시지 영역: 뉴스·체결·힌트·채팅만 흘러감
+#   └ 마지막  입력 줄 '> '
 #
 # 구조: 메인 스레드(입력 → 프로토콜 메시지로 변환 → 전송) + 수신 스레드(받은 줄 → 화면 표시)
 #
@@ -13,8 +19,10 @@
 #   ⑦ ID가 겹치면 접속을 끊지 않고 다른 ID로 다시 등록 (id 새이름)
 #   ⑧ 입력 줄 고정: 맨 아랫줄은 입력 전용, 받은 메시지는 그 위에만 찍힌다 → 치던 글자가 섞이지 않음
 #   ⑨ 라운드 결과 카드: 장 마감 때 오는 시세·속보·뉴스·시황·순위를 모았다가 한 덩어리로 출력
+#   ⑩ 상단 상태판: 시세·내 자산·보유 주식·남은 시간을 고정 위치에서 갱신 (창이 작으면 ⑨로 자동 전환)
 
 import os
+import re
 import shutil
 import sys
 import time
@@ -29,26 +37,63 @@ COLOR = '--no-color' not in sys.argv
 if COLOR and os.name == 'nt':
     os.system('')                    # Windows 명령 프롬프트에서 색(ANSI) 표시를 켠다
 
+BOARD_ROWS = 10      # 상단 상태판 줄 수
+MIN_H, MIN_W = 20, 60   # 이보다 작은 창이면 상태판을 끄고 카드 방식으로
+ANSI = re.compile(r'\033\[[0-9;]*m')
+
+
+def clip(text, w):
+    # 색 코드는 빼고 화면 칸 수(한글 2칸)로 w칸까지만 남긴다 — 상태판 줄이 꺾이지 않게
+    out, used, i = [], 0, 0
+    while i < len(text):
+        m = ANSI.match(text, i)
+        if m:
+            out.append(m.group()); i = m.end(); continue
+        cw = 2 if unicodedata.east_asian_width(text[i]) in 'WF' else 1
+        if used + cw > w:
+            break
+        out.append(text[i]); used += cw; i += 1
+    return ''.join(out) + ('\033[0m' if COLOR else '')
+
+
 class Screen:
-    # 화면 맨 아랫줄을 입력 전용으로 고정한다 (ANSI 스크롤 영역).
-    #   1 ~ (높이-1)줄 : 받은 메시지가 쌓이며 위로 밀려 올라가는 영역
-    #   마지막 줄      : '> ' 입력 줄 — 메시지가 와도 치던 글자가 그대로 남는다
-    def __init__(self, enabled):
+    # ANSI 스크롤 영역으로 화면을 세 부분으로 나눈다.
+    #   1 ~ 10줄         : 상단 상태판 (board_on일 때) — 커서를 옮겨 그 자리만 다시 그린다
+    #   그 아래 ~ (높이-1): 받은 메시지가 쌓이며 위로 밀려 올라가는 영역
+    #   마지막 줄         : '> ' 입력 줄 — 메시지가 와도 치던 글자가 그대로 남는다
+    def __init__(self, enabled, board=True):
         self.enabled = enabled
-        self.lock = Lock()           # 수신 스레드와 메인 스레드가 동시에 화면에 쓰지 않도록
-        self.height = 0
+        self.want_board = board
+        self.board_on = False
+        self.lock = Lock()           # 수신 스레드 · 타이머 스레드 · 메인 스레드가 동시에 화면에 쓰지 않도록
+        self.height = self.width = 0
 
     def _fit(self):
-        h = shutil.get_terminal_size().lines
-        if h != self.height:         # 처음이거나 창 크기가 바뀌면 영역을 다시 잡는다
-            self.height = h
-            sys.stdout.write(f'\033[1;{h - 1}r')
+        size = shutil.get_terminal_size()
+        if (size.lines, size.columns) == (self.height, self.width):
+            return
+        self.height, self.width = size.lines, size.columns   # 처음이거나 창 크기가 바뀜 → 다시 배치
+        self.board_on = self.want_board and size.lines >= MIN_H and size.columns >= MIN_W
+        top = BOARD_ROWS + 1 if self.board_on else 1
+        sys.stdout.write(f'\033[2J\033[{top};{self.height - 1}r')   # 화면 지우고 메시지 영역 지정
+        self._draw_board()
+        sys.stdout.write(f'\033[{self.height};1H\033[2K> ')        # 영역 지정은 커서를 옮기므로 입력 줄로
+
+    def _draw_board(self, rows=None):
+        if not self.board_on:
+            return
+        lines = board_lines(self.width - 1)
+        sys.stdout.write('\0337')
+        for i, line in enumerate(lines[:BOARD_ROWS]):
+            if rows is None or i in rows:
+                sys.stdout.write(f'\033[{i + 1};1H\033[2K{clip(line, self.width - 1)}')
+        sys.stdout.write('\0338')
 
     def start(self):
         if self.enabled:
-            sys.stdout.write('\033[2J')        # 화면 지우기
-            self._fit()
-            self.prompt()
+            with self.lock:
+                self._fit()
+                sys.stdout.flush()
 
     def out(self, text):
         with self.lock:
@@ -59,6 +104,14 @@ class Screen:
             # 커서 저장 → 메시지 영역 마지막 줄로 → 한 줄 올리고 출력 → 커서를 입력 줄로 되돌림
             sys.stdout.write(f'\0337\033[{self.height - 1};1H\n{text}\0338')
             sys.stdout.flush()
+
+    def board(self, rows=None):
+        # 상태판 다시 그리기 (rows를 주면 그 줄만 — 타이머는 첫 줄만)
+        if self.enabled:
+            with self.lock:
+                self._fit()
+                self._draw_board(rows)
+                sys.stdout.flush()
 
     def prompt(self):
         if self.enabled:
@@ -78,6 +131,96 @@ screen = Screen(enabled=False)       # 실행할 때 켠다 (main)
 
 def say(text):
     screen.out(text)
+
+
+BOARD = {            # 상단 상태판에 보여 줄 내용 (받은 메시지로 갱신)
+    'state': '대기 중', 'round': 0, 'rounds': 0, 'host': '',
+    'prices': {}, 'rates': {}, 'marks': {},
+    'cash': None, 'hold': '-', 'value': None, 'frozen_round': None,
+}
+
+
+def board_lines(w):
+    # 상태판 10줄을 만든다
+    b = BOARD
+    line = '─' * min(w, 60)
+    if b['state'] == '장 열림' and round_info['end']:
+        left = max(0, int(round_info['end'] - time.time() + 0.5))
+        clock = paint(f'남은 {left:2d}초', 'red' if left <= 5 else 'yellow')
+        status = f'{b["round"]}/{b["rounds"]}라운드 · 장 열림 · {clock}'
+    elif b['state'] == '대기 중':
+        status = f'대기 중 · 방장 {b["host"] or "-"} 이 start 하면 시작'
+    else:
+        status = f'{b["round"]}/{b["rounds"]}라운드 · {b["state"]}'
+    who = '관리자' if MY_ID == 'admin' else (MY_ID or '')
+    rows = [paint(' StockBattle', 'cyan') + f' │ {status} │ {who}', paint(line, 'cyan')]
+    codes = list(b['prices']) or list(STOCK_NAMES)
+    for code in codes[:4]:
+        name = pad(f' {code} {STOCK_NAMES.get(code, "")}', 18)
+        p = b['prices'].get(code)
+        rate = b['rates'].get(code)
+        if p == 0:
+            price, change = ' ' * 8, paint('상장폐지', 'magenta')
+        elif p is None:
+            price, change = '       -', ''
+        else:
+            price = f'{won(p):>8}'
+            change = ('' if rate is None else paint(f'▲{rate:.1f}%', 'red') if rate > 0 else
+                      paint(f'▼{-rate:.1f}%', 'blue') if rate < 0 else ' 0.0%')
+        mark = b['marks'].get(code, '')
+        rows.append(f'{name}{price}  {pad_ansi(change, 8)}{mark}')
+    rows.append(paint(line, 'cyan'))
+    if MY_ID == 'admin':
+        rows.append(' 관리자 모드 │ 공지 · 강퇴 · 뉴스 지정')
+        rows.append(' 명령: 공지 내용 · 강퇴 이름 · 뉴스 HANB -12 내용 · help')
+    elif b['value'] is None:
+        rows.append(' 내 자산 1,000,000원 │ 현금 1,000,000원')
+        rows.append(' 보유 없음 · 매수 HANB 10 으로 주문')
+    else:
+        rows.append(f' 내 자산 {won(b["value"])}원 ({signed(b["value"] - 1_000_000)}) │ 현금 {won(b["cash"])}원')
+        frozen = paint('  ⚠ 이번 라운드 주문 금지', 'magenta') if b['frozen_round'] == b['round'] and b['state'] == '장 열림' else ''
+        rows.append(f' 보유 {holdings_text(b["hold"])}{frozen}')
+    rows.append(paint('═' * min(w, 60), 'cyan'))
+    return rows
+
+
+def holdings_text(hold):
+    # 'BADA*10,HANB*10' → 'BADA 10주 · HANB 10주'
+    items = [h.split('*') for h in hold.split(',') if '*' in h]
+    return ' · '.join(f'{code} {qty}주' for code, qty in items) if items else '없음'
+
+
+def pad_ansi(s, w):
+    # 색 코드가 섞인 글자를 화면 칸 수 기준으로 맞춘다
+    return s + ' ' * max(0, w - width(ANSI.sub('', s)))
+
+
+def timer_loop():
+    # 장이 열려 있는 동안 1초마다 상태판 첫 줄(남은 시간)만 다시 그린다
+    while not stop.is_set():
+        time.sleep(1)
+        if screen.board_on and BOARD['state'] == '장 열림':
+            screen.board(rows={0})
+
+
+SOCK = None          # 서버 소켓 (main에서 정함)
+send_lock = Lock()   # 입력 스레드와 수신 스레드(자동 계좌 조회)가 동시에 보내지 않도록
+silent_me = [0]      # 자동으로 보낸 계좌 조회 수 → 그 응답은 화면에 찍지 않고 상태판에만
+
+
+def request(*fields):
+    with send_lock:
+        send_line(SOCK, *fields)
+
+
+def refresh_me():
+    # 내 자산 줄을 채우려고 계좌를 조용히 조회한다 (플레이어만)
+    if screen.board_on and MY_ID and MY_ID != 'admin' and SOCK:
+        silent_me[0] += 1
+        try:
+            request('TRADE', 'ME')
+        except OSError:
+            pass
 
 
 MY_ID = None         # 내 ID ('admin'이면 관리자)
@@ -112,6 +255,9 @@ NEXT_STEP = {        # 실패했을 때 다음에 할 일 안내 — (명령, �
     'Need_ID': '등록이 먼저입니다. ID(관리자는 비밀번호)를 입력하고 엔터를 누르세요',
     'Not_Host': '방장이 start 를 입력해야 시작됩니다',
 }
+
+SHORT_HELP = '명령: 매수 HANB 10 · 매도 HANB all · 계좌 · 방해 lee · 귓 lee 내용 · 그냥 입력=채팅 · help 전체'
+SHORT_HELP_ADMIN = '명령: 공지 내용 · 강퇴 lee · 뉴스 HANB -12 내용 · help 전체'
 
 HELP_PLAYER = """───────── 명령어 (한글로 써도 됩니다) ─────────
   start   | 시작              게임 시작 (방장)
@@ -218,16 +364,63 @@ def ranking(text):
 card = None         # 장 마감 ~ 중간 순위 사이에 오는 메시지를 모으는 곳
 
 
+def line_width():
+    # 상태판과 같은 폭 (60칸, 창이 더 좁으면 창 폭)
+    return min(60, (screen.width or 61) - 1)
+
+
 def card_lines(title, body):
-    bar = paint('┃', 'cyan')
-    top = paint(f'┏━━━━━━━━━━ {title} ━━━━━━━━━━', 'cyan')
-    return '\n'.join([top] + [f'{bar} {line}' for line in body] + [paint('┗' + '━' * 34, 'cyan')])
+    # 상태판과 같은 모양: ═ 제목 줄 / 내용 / ─ 마감 줄 (옆 테두리 없음 → 글꼴이 달라도 안 깨짐)
+    w = line_width()
+    head = f'══ {title} '
+    top = paint(head + '═' * max(3, w - width(head)), 'cyan')
+    return '\n'.join([top] + [f' {line}' for line in body] + [paint('─' * w, 'cyan')])
+
+
+def board_round_result(k):
+    # 상태판 모드: 시세·표시·순위는 상태판에 반영하고, 메시지 영역에는 뉴스만 짧게
+    prev = BOARD['prices']
+    if k['prices']:
+        BOARD['rates'] = {c: round((p - prev[c]) / prev[c] * 100, 1) for c, p in k['prices'].items()
+                          if prev.get(c)}
+        BOARD['prices'] = dict(k['prices'])
+        last_prices.update(k['prices'])
+    marks = {}
+    if k['break']:
+        marks[k['break'][0]] = paint('속보', 'yellow')
+    for code in k['halt']:
+        marks[code] = paint('다음 라운드 정지', 'magenta')
+    BOARD['marks'] = marks
+    screen.board()
+    if int(k['n']) < BOARD['rounds']:                   # 마지막 라운드 뒤에는 정산 결과(SETTLE)로 채운다
+        refresh_me()
+    lines = [paint(f'── {k["n"]}라운드 마감 ' + '─' * 20, 'cyan')]
+    if k['break']:
+        code, rate, text = k['break']
+        tail = '상장폐지' if rate == 'DELIST' else f'{rate}%'
+        lines.append(paint(f' 속보 {text} ({code} {tail})', 'yellow'))
+    for code, why in k['delist']:
+        lines.append(paint(f' 상폐 {code} {why} — 보유 주식 소멸', 'magenta'))
+    for code in k['halt']:
+        lines.append(paint(f' 정지 {code} 다음 라운드 거래 정지', 'magenta'))
+    if k['reason']:
+        code, rate, text = k['reason']
+        lines.append(f' 뉴스 {text} ({code} {arrow(rate)})')
+    if k['brief']:
+        lines.append(' 시황 ' + k['brief'])
+    if len(lines) == 1:
+        lines.append(paint(' 큰 움직임 없음', 'gray'))
+    if k['rank'] is not None:
+        lines.append(f' 순위 {ranking(k["rank"])}')
+    return '\n'.join(lines)
 
 
 def render_card():
-    # 모아 둔 라운드 결과를 카드 하나로
+    # 모아 둔 라운드 결과를 카드 하나로 (상태판이 있으면 뉴스만)
     global card
     k, card = card, None
+    if screen.board_on:
+        return board_round_result(k)
     marks = {}
     if k['break']:
         marks[k['break'][0]] = paint('속보', 'yellow')
@@ -281,11 +474,15 @@ def show_reply(line, f):
     if key == ('CONN', 'ID'):
         MY_ID = r[0]
         LOGIN['done'] = True
-        return paint(f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원', 'green') + '\n' + HELP_PLAYER
+        screen.board()
+        tip = paint(SHORT_HELP, 'gray') if screen.board_on else HELP_PLAYER
+        return paint(f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원', 'green') + '\n' + tip
     if key == ('CONN', 'ADMIN'):
         MY_ID = 'admin'
         LOGIN['done'] = True
-        return paint('[관리자] 관리자 모드로 접속했습니다', 'green') + '\n' + HELP_ADMIN
+        screen.board()
+        tip = paint(SHORT_HELP_ADMIN, 'gray') if screen.board_on else HELP_ADMIN
+        return paint('[관리자] 관리자 모드로 접속했습니다', 'green') + '\n' + tip
     if key == ('CONN', 'KICK'):
         return f'[강퇴] {r[0]} 님을 내보냈습니다'
     # GAME
@@ -293,14 +490,27 @@ def show_reply(line, f):
         return '[시작] 게임을 시작합니다'
     # TRADE
     if key in (('TRADE', 'BUY'), ('TRADE', 'SELL')):
+        refresh_me()                                    # 상태판의 내 자산 줄 갱신
         kind = paint('매수', 'red') if f[2] == 'BUY' else paint('매도', 'blue')
         return f'[체결] {r[0]} {r[1]}주 {kind} @{won(r[2])}원 · 남은 현금 {won(r[3])}원'
     if key == ('TRADE', 'FREEZE'):
         return f'[방해] {r[0]} 님의 {r[1]}라운드 주문을 막았습니다 (아이템 소진)'
     if key == ('TRADE', 'ME'):
+        silent = silent_me[0] > 0
+        if silent:
+            silent_me[0] -= 1
+        if not (silent and '게임 종료' in BOARD['state']):  # 종료 뒤 늦게 온 자동 조회는 정산 결과를 덮지 않게
+            BOARD.update(cash=int(r[0]), hold=r[1], value=int(r[2]))
+            screen.board()
+        if silent:                                      # 자동 조회 응답은 상태판에만
+            return ''
         profit = int(r[2]) - 1_000_000
         return f'[내 계좌] 현금 {won(r[0])}원 · 보유 {r[1]} · 평가 자산 {won(r[2])}원 ({signed(profit)}원)'
     # MARKET
+    if key == ('MARKET', 'PRICE') and screen.board_on:
+        BOARD['prices'].update(parse_prices(r[1]))
+        screen.board()
+        return '[시세] 위 상태판을 갱신했습니다'
     if key == ('MARKET', 'PRICE'):
         prices = parse_prices(r[1])
         saved = dict(last_prices)                       # 조회는 등락 기준을 바꾸지 않는다
@@ -332,6 +542,8 @@ def show_push(line, f):
     if key == ('CONN', 'LEFT'):
         return f'[퇴장] {d[0]} 님 (현재 {d[1]}명)'
     if key == ('CONN', 'HOST'):
+        BOARD['host'] = d[0]
+        screen.board()
         tip = ' — 모두 모이면 start 로 시작하세요' if d[0] == MY_ID else ''
         return f'[방장] {d[0]} 님이 방장입니다{tip}'
     if key == ('CONN', 'KICKED'):
@@ -342,18 +554,32 @@ def show_push(line, f):
         prices = parse_prices(d[2])
         known_codes.clear()
         known_codes.update(prices)
+        BOARD.update(state='시작', round=0, rounds=int(d[0]), prices=dict(prices), rates={}, marks={},
+                     cash=None, hold='-', value=None, frozen_round=None)
+        if screen.board_on:
+            last_prices.update(prices)
+            screen.board()
+            return paint(f'━━ 게임 시작 · {d[0]}라운드 × {d[1]}초 ━━', 'cyan')
         return card_lines(f'게임 시작 · {d[0]}라운드 × {d[1]}초', ['시작가'] + price_rows(prices))
     if key == ('GAME', 'OPEN'):
         flush_card()
         round_info['no'], round_info['end'] = int(d[0]), time.time() + int(d[1])
-        return paint(f'── {d[0]}라운드 장 열림 · {d[1]}초 ── 주문하세요', 'cyan')
+        BOARD.update(state='장 열림', round=int(d[0]))
+        BOARD['marks'] = {code: paint('거래 정지', 'magenta') for code, m in BOARD['marks'].items() if '정지' in m}
+        screen.board()
+        tail = '' if MY_ID == 'admin' else ' 주문하세요'
+        return paint(f'── {d[0]}라운드 장 열림 · {d[1]}초 ──{tail}', 'cyan')
     if key == ('GAME', 'CLOSE'):
         round_info['end'] = None
+        BOARD['state'] = '장 마감'
+        screen.board(rows={0})
         card = {'n': d[0], 'prices': None, 'break': None, 'reason': None, 'brief': None,
                 'delist': [], 'halt': [], 'rank': None}
         return ''                                   # 카드에 모았다가 중간 순위 때 한 번에 출력
     if key == ('GAME', 'SETTLE'):
         flush_card()
+        BOARD.update(state='게임 종료', value=int(d[3]), cash=int(d[3]), hold='-')
+        screen.board()
         rows = [('보유 주식 매도', d[0]), ('수수료 0.1%', d[1]), ('세금 수익의 10%', d[2]), ('최종 자산', d[3])]
         body = [f'{pad(label, 16)}{won(v):>10}원' for label, v in rows]
         body[-1] += f'  (수익 {signed(d[4])}원)'
@@ -361,6 +587,8 @@ def show_push(line, f):
     if key == ('GAME', 'END'):
         flush_card()
         round_info['end'] = None
+        BOARD['state'] = '게임 종료 · 방장이 start 하면 새 게임'
+        screen.board()
         rows = [r.split('=') for r in d[0].split(',') if '=' in r]
         body = [f'{i}. {pad(n, 12)} {won(v.split("/")[0]):>10}원  (수익 {signed(v.split("/")[1])}원)'
                 + (paint('  ← 나', 'yellow') if n == MY_ID else '')
@@ -371,6 +599,7 @@ def show_push(line, f):
     # TRADE
     if key == ('TRADE', 'FROZEN'):
         if d[1] == MY_ID:
+            BOARD['frozen_round'] = int(d[2])
             return paint(f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다', 'magenta')
         return f'[방해] {d[0]} 님이 {d[1]} 님을 묶었습니다 ({d[2]}라운드 주문 금지)'
     # MARKET · NEWS — 장 마감 중이면 카드에 모은다
@@ -578,7 +807,10 @@ if __name__ == '__main__':
         sys.exit()
 
     screen.enabled = '--plain' not in sys.argv and sys.stdout.isatty()
+    screen.want_board = '--no-board' not in sys.argv
+    SOCK = sock
     screen.start()
+    Thread(target=timer_loop, daemon=True).start()
     LOGIN['mode'] = mode
     send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
@@ -601,13 +833,14 @@ if __name__ == '__main__':
             say(paint(f'> {msg}', 'gray'))
         word = ALIASES.get(msg, msg.lower())                # 한 단어로만 친 경우의 명령
         if word == 'q':
-            send_line(sock, 'CONN', 'QUIT')
+            request('CONN', 'QUIT')
             break
         if word == 'help':
             say(HELP_ADMIN if MY_ID == 'admin' else HELP_PLAYER)
             continue
         if msg.startswith('raw '):                          # 테스트용: 프로토콜 원문 그대로
-            sock.sendall((msg[4:] + '\n').encode())
+            with send_lock:
+                sock.sendall((msg[4:] + '\n').encode())
             continue
         first = msg.split()[0].lower()
         if not LOGIN['done'] and first not in ('id', 'admin'):
@@ -616,7 +849,7 @@ if __name__ == '__main__':
             fields = to_protocol(msg)
         if fields:
             try:
-                send_line(sock, *fields)
+                request(*fields)
             except OSError:
                 break
 

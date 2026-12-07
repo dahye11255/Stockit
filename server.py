@@ -490,7 +490,10 @@ def client_com(cs):
             if not running:
                 break
     except (OSError, UnicodeDecodeError) as e:
-        log.info('연결 오류: %s', e)
+        with lock:
+            closed_by_us = cs not in alive               # 강퇴 등으로 서버가 먼저 닫은 소켓 → 오류 아님
+        if not closed_by_us:
+            log.info('연결 오류: %s', e)
     finally:
         remove_client(cs)
 
