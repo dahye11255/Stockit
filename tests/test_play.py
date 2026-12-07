@@ -58,7 +58,7 @@ lee.expect('GAME:OPEN:1')
 # TRADE — 주문
 kim.send('TRADE:BUY:HANB:10')
 check('매수 체결', kim.expect('Success:TRADE:BUY') == 'Success:TRADE:BUY:HANB:10:70000:300000')
-check('다른 사람에게 체결 알림', lee.expect('TRADE:FILL') == 'TRADE:FILL:kim:BUY:HANB:10:70000')
+check('남의 체결은 알리지 않음', not any(l.startswith('TRADE') for l in lee.lines(0.3) + admin.lines(0.1)))
 kim.send('TRADE:BUY:HANB:100')
 check('현금 부족', kim.expect('Fail:TRADE:BUY') == 'Fail:TRADE:BUY:No_Cash')
 kim.send('TRADE:ME')

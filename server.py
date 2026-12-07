@@ -326,12 +326,10 @@ def trade_order(cs, me, args, act):
             success, result = game.buy(me, stock, qty)
         else:
             success, result = game.sell(me, stock, qty)
-        targets = everyone(exclude=cs)
     if not success:
         return fail(cs, 'TRADE', act, result)
     price, cash = result
-    ok(cs, 'TRADE', act, stock, qty, price, cash)
-    broadcast(targets, 'TRADE', 'FILL', me, act, stock, qty, price)
+    ok(cs, 'TRADE', act, stock, qty, price, cash)     # 체결 결과는 본인에게만 — 남의 매매는 알려 주지 않는다
 
 
 def trade_buy(cs, me, args):

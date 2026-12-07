@@ -302,9 +302,6 @@ def show_push(line, f):
         if d[1] == MY_ID:
             return paint(f'[방해] {d[0]} 님이 나를 묶었습니다 — {d[2]}라운드에는 주문할 수 없습니다', 'magenta')
         return f'[방해] {d[0]} 님이 {d[1]} 님을 묶었습니다 ({d[2]}라운드 주문 금지)'
-    if key == ('TRADE', 'FILL'):
-        kind = '매수' if d[1] == 'BUY' else '매도'
-        return f'[알림] {d[0]} 님이 {d[2]} {d[3]}주 {kind} @{won(d[4])}원'
     # MARKET
     if key == ('MARKET', 'TICK'):
         return f'[시세 #{d[0]}] ' + price_board(parse_prices(d[1]))
