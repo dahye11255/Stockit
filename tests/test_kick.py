@@ -2,7 +2,7 @@
 # 12/5 실행 로그에서 찾은 문제 재현: 강퇴된 사람이 2분 동안 남아 있어
 #   ① 같은 ID로 재가입 불가(ID_Taken)  ② 방장이 안 넘어가 start 불가(Not_Host)
 # 서버를 짧은 설정으로 먼저 켜 두고 실행:
-#   python server.py --rounds 1 --sec 1
+#   python server.py --rounds 1 --sec 2
 #   python tests/test_kick.py
 
 from helper import TestClient, check, summary
@@ -44,9 +44,18 @@ c1.send('GAME:START')
 check('새 게임 시작', c1.expect('Success:GAME:START') == 'Success:GAME:START')
 start = c4.expect('GAME:START:')
 check('새 게임은 초기 시세로 시작', 'HANB=70000' in start, start)
-c1.expect('GAME:END', wait=5)
 
-for c in (admin, c1, c2b, c3, c4):
+# 게임 중 강퇴 → 그 사람은 게임에서 빠진다 (12/7 로그: 강퇴된 2를 얼릴 수 있었고 1등까지 함)
+c1.expect('GAME:OPEN:1')
+admin.lines()
+admin.send('CONN:KICK:4')
+admin.expect('Success:CONN:KICK')
+c1.send('TRADE:FREEZE:4')
+check('강퇴된 사람은 방해 대상 아님', c1.expect('Fail:TRADE:FREEZE') == 'Fail:TRADE:FREEZE:No_Such_User')
+end = c1.expect('GAME:END', wait=5)
+check('강퇴된 사람은 최종 순위에서 빠짐', '4=' not in end and '1=' in end, end)
+
+for c in (admin, c1, c2b, c3):
     c.send('CONN:QUIT')
     c.close()
 c2.close()

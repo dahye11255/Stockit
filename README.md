@@ -107,6 +107,7 @@ python client.py
 - **거래 정지**: 한 라운드에 −10% 이상 떨어지면 다음 라운드 거래 정지.
 - **상장폐지**: 상장폐지 뉴스, 또는 시작가의 50% 미만 → 가격 0, 보유 주식 소멸.
 - **종료 정산**: 보유 주식 자동 매도, 수수료 0.1%, 수익의 10% 세금 → 최종 자산·수익 순위. 끝나면 방장이 `start`로 새 판.
+- **게임 중 퇴장·강퇴**: 그 사람은 게임에서 빠집니다 (순위·방해·힌트 대상 아님). 다른 사람의 매매 내역은 알려 주지 않습니다.
 
 ## 6. 프로토콜 SBP/1.0 (요약)
 
@@ -137,7 +138,7 @@ python -m unittest tests.test_game                 # 단위 테스트 (서버 �
 | `python tests/test_play.py` | `python server.py --rounds 2 --sec 2` | 귓속말·채팅·공지, 권한, 강퇴, 게임 진행 |
 | `python tests/test_news.py` | `python server.py --rounds 3 --sec 2` | 뉴스 속보, 힌트, 상장폐지, 관리자 뉴스 |
 | `python tests/test_item.py` | `python server.py --rounds 3 --sec 4` | 방해 아이템, MAX/ALL 주문, 종료 정산 |
-| `python tests/test_kick.py` | `python server.py --rounds 1 --sec 1` | 강퇴 즉시 정리, 재가입, 새 판 |
+| `python tests/test_kick.py` | `python server.py --rounds 1 --sec 2` | 강퇴 즉시 정리, 재가입, 새 판, 게임 중 강퇴자 제외 |
 
 ## 8. 시연 순서 (seed 25 기준)
 

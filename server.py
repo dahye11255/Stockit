@@ -193,8 +193,7 @@ def remove_client(cs):
                 if s is cs:
                     name = cid
                     del clients[cid]
-                    if game.state == 'WAITING':          # 시작 전이면 계좌도 지운다
-                        game.accounts.pop(cid, None)
+                    game.accounts.pop(cid, None)         # 나간 사람은 게임에서 뺀다 → 순위·방해·힌트 대상 아님
                     if cid == host_id:                   # 방장이 나가면 다음 사람에게 위임
                         host_id = next(iter(clients), None)
                         new_host = host_id

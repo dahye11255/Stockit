@@ -81,6 +81,7 @@ def say(text):
 
 
 MY_ID = None         # 내 ID ('admin'이면 관리자)
+LOGIN = {'mode': '1', 'done': False}   # 접속 방식(1 플레이어 / 2 관리자)과 등록 완료 여부
 last_prices = {}     # 등락률 표시용 직전 시세
 known_codes = set()  # 게임 시작 때 받은 종목 코드 (입력 검사용)
 round_info = {'no': 0, 'end': None}   # 현재 라운드와 마감 시각 (남은 시간 표시용)
@@ -103,12 +104,12 @@ REASONS = {          # 오류 코드 → 사용자에게 보여줄 설명
 }
 
 NEXT_STEP = {        # 실패했을 때 다음에 할 일 안내 — (명령, 이유) 또는 이유만
-    (('CONN', 'ID'), 'ID_Taken'): '다른 ID로 다시 등록하세요:  id 새이름',
-    (('CONN', 'ID'), 'Bad_Format'): f'ID는 {MAX_ID}자 이하, 공백과 {ID_BANNED.strip()} 는 쓸 수 없습니다:  id 새이름',
-    (('CONN', 'ID'), 'Game_Running'): '게임이 끝나면 다시 등록하세요:  id 이름',
-    (('CONN', 'ADMIN'), 'Wrong_Password'): '다시 시도하세요:  admin 비밀번호',
-    (('CONN', 'ADMIN'), 'Already_Admin'): '플레이어로 참가하려면:  id 이름',
-    'Need_ID': '먼저 등록하세요:  id 이름  (관리자는 admin 비밀번호)',
+    (('CONN', 'ID'), 'ID_Taken'): '다른 ID를 입력하고 엔터를 누르세요',
+    (('CONN', 'ID'), 'Bad_Format'): f'ID를 다시 입력하세요 ({MAX_ID}자 이하, 공백과 {ID_BANNED.strip()} 제외)',
+    (('CONN', 'ID'), 'Game_Running'): '게임이 끝나면 ID를 다시 입력하고 엔터를 누르세요',
+    (('CONN', 'ADMIN'), 'Wrong_Password'): '비밀번호를 다시 입력하고 엔터를 누르세요',
+    (('CONN', 'ADMIN'), 'Already_Admin'): '플레이어로 참가합니다. ID를 입력하고 엔터를 누르세요',
+    'Need_ID': '등록이 먼저입니다. ID(관리자는 비밀번호)를 입력하고 엔터를 누르세요',
     'Not_Host': '방장이 start 를 입력해야 시작됩니다',
 }
 
@@ -270,6 +271,8 @@ def show_reply(line, f):
     status, key, r = f[0], (f[1], f[2]), f[3:]
     if status == 'Fail':
         text = paint(f'[실패] {f[1]}:{f[2]} — {REASONS.get(r[0], r[0])}', 'red')
+        if key == ('CONN', 'ADMIN') and r[0] == 'Already_Admin':
+            LOGIN['mode'] = '1'
         tip = NEXT_STEP.get((key, r[0])) or NEXT_STEP.get(r[0])
         return text + (f'\n       → {tip}' if tip else '')
     # CONN
@@ -277,9 +280,11 @@ def show_reply(line, f):
         return f'[접속] 프로토콜 {r[0]} 확인'
     if key == ('CONN', 'ID'):
         MY_ID = r[0]
+        LOGIN['done'] = True
         return paint(f'[등록] {r[0]} 님, 초기 자금 {won(r[1])}원', 'green') + '\n' + HELP_PLAYER
     if key == ('CONN', 'ADMIN'):
         MY_ID = 'admin'
+        LOGIN['done'] = True
         return paint('[관리자] 관리자 모드로 접속했습니다', 'green') + '\n' + HELP_ADMIN
     if key == ('CONN', 'KICK'):
         return f'[강퇴] {r[0]} 님을 내보냈습니다'
@@ -482,6 +487,17 @@ def check_order(words):
     return [code, qty]
 
 
+def login_retry(msg):
+    # 등록 전에 입력한 줄은 채팅이 아니라 로그인 재시도로 본다 (관리자면 비밀번호, 플레이어면 ID)
+    if LOGIN['mode'] == '2':
+        if SEP in msg or ' ' in msg:
+            return warn('비밀번호에는 공백과 ":"를 쓸 수 없습니다')
+        return ['CONN', 'ADMIN', msg]
+    if not (0 < len(msg) <= MAX_ID) or any(ch in msg for ch in ID_BANNED) or msg.lower() == 'admin':
+        return warn(f'ID는 {MAX_ID}자 이하, 공백과 {ID_BANNED.strip()} 는 쓸 수 없습니다. 다시 입력하세요')
+    return ['CONN', 'ID', msg]
+
+
 def to_protocol(msg):
     # 사용자 입력 → 프로토콜 필드 목록 [카테고리, 동작, 인자...]. 보낼 게 없으면 None.
     words = msg.split()
@@ -494,6 +510,7 @@ def to_protocol(msg):
     if cmd in ('to', 'notice', 'event', 'chat') and len(msg) > MAX_TEXT + 30:
         return warn(f'본문은 {MAX_TEXT}자까지 보낼 수 있습니다')
     if cmd == 'admin':
+        LOGIN['mode'] = '2'
         return ['CONN', 'ADMIN', words[1]] if len(words) == 2 else warn('형식: admin 비밀번호')
     if cmd in ('buy', 'sell'):
         order = check_order(words)
@@ -501,6 +518,7 @@ def to_protocol(msg):
     if cmd == 'time':
         return warn(remaining()) if len(words) == 1 else warn('time 은 뒤에 아무것도 붙이지 않습니다')
     if cmd == 'id':
+        LOGIN['mode'] = '1'
         return ['CONN', 'ID', words[1]] if len(words) == 2 else warn('형식: id 새이름')
     if cmd == 'freeze':
         return ['TRADE', 'FREEZE', words[1]] if len(words) == 2 else warn('형식: freeze lee')
@@ -561,6 +579,7 @@ if __name__ == '__main__':
 
     screen.enabled = '--plain' not in sys.argv and sys.stdout.isatty()
     screen.start()
+    LOGIN['mode'] = mode
     send_line(sock, 'CONN', 'HELLO', VERSION)              # 1) 버전 확인
     if mode == '2':
         send_line(sock, 'CONN', 'ADMIN', secret)           # 2) 관리자 등록
@@ -590,7 +609,11 @@ if __name__ == '__main__':
         if msg.startswith('raw '):                          # 테스트용: 프로토콜 원문 그대로
             sock.sendall((msg[4:] + '\n').encode())
             continue
-        fields = to_protocol(msg)
+        first = msg.split()[0].lower()
+        if not LOGIN['done'] and first not in ('id', 'admin'):
+            fields = login_retry(msg)                       # 등록 전 → 로그인 다시 시도
+        else:
+            fields = to_protocol(msg)
         if fields:
             try:
                 send_line(sock, *fields)
